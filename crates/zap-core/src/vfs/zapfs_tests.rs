@@ -534,3 +534,20 @@ mod slow_device {
         assert_eq!(fake.file("/sdcard/doc.txt"), Some(b"NEWCONTENT".to_vec()));
     }
 }
+
+#[tokio::test]
+async fn rescue_pending_copies_unsent_files() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    let (id, _) =
+        s.fs.create(dcim, &name("new.txt"), sattr(None))
+            .await
+            .unwrap();
+    s.fs.write(id, 0, b"precious").await.unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    assert_eq!(s.fs.rescue_pending(dest.path()).unwrap(), (1, 0));
+    assert_eq!(
+        std::fs::read(dest.path().join("DCIM/new.txt")).unwrap(),
+        b"precious"
+    );
+}
