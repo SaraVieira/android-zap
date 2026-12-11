@@ -264,6 +264,24 @@ impl WriteBack {
         items
     }
 
+    pub fn in_flight_under(&self, path: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .in_flight
+            .keys()
+            .any(|k| under(k, path))
+    }
+
+    pub fn pending_under(&self, path: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .keys()
+            .any(|k| k != path && under(k, path))
+    }
+
     pub fn is_in_flight(&self, path: &str) -> bool {
         self.state.lock().unwrap().in_flight.contains_key(path)
     }

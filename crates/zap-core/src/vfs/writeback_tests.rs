@@ -217,3 +217,25 @@ fn failed_reports_orphaned_upload() {
     wb.discard("/a");
     assert!(wb.failed(&item));
 }
+
+#[test]
+fn in_flight_under_matches_subtree() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/D/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    assert!(wb.in_flight_under("/D"));
+    assert!(wb.in_flight_under("/D/a"));
+    assert!(!wb.in_flight_under("/D2"));
+    wb.complete(&item);
+    assert!(!wb.in_flight_under("/D"));
+}
+
+#[test]
+fn pending_under_excludes_the_path_itself() {
+    let (_d, wb) = writeback(1000);
+    wb.create_empty("/D/x/y").unwrap();
+    assert!(wb.pending_under("/D"));
+    assert!(wb.pending_under("/D/x"));
+    assert!(!wb.pending_under("/D/x/y"));
+    assert!(!wb.pending_under("/D2"));
+}
