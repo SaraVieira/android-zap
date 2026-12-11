@@ -94,6 +94,16 @@ impl WriteBack {
         names
     }
 
+    pub fn pending_files(&self) -> Vec<(String, PathBuf)> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending
+            .iter()
+            .map(|(path, pending)| (path.clone(), pending.temp.clone()))
+            .collect()
+    }
+
     pub fn create_empty(&self, path: &str) -> io::Result<()> {
         let temp = self.new_temp_path();
         File::create(&temp)?;

@@ -1,11 +1,13 @@
 use crate::vfs::{Flusher, ZapFs};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::ffi::CStr;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
-const MOUNT_OPTIONS: &str = "nolocks,locallocks,vers=3,tcp,soft,intr,timeo=300,retrans=2,rsize=1048576,wsize=1048576,actimeo=5";
+const MOUNT_OPTIONS: &str = "locallocks,vers=3,tcp,soft,intr,timeo=300,retrans=2,deadtimeout=60,rsize=1048576,wsize=1048576,actimeo=5";
+const MAX_NAME_BYTES: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountError {
@@ -13,6 +15,8 @@ pub enum MountError {
     Io(#[from] std::io::Error),
     #[error("mount_nfs failed: {0}")]
     MountFailed(String),
+    #[error("invalid volume name: {0:?}")]
+    InvalidName(String),
 }
 
 pub fn sanitize_volume_name(name: &str) -> String {
@@ -26,122 +30,247 @@ pub fn sanitize_volume_name(name: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    let mut result = cleaned.trim().trim_start_matches('.').trim().to_string();
+    if result.len() > MAX_NAME_BYTES {
+        let mut end = MAX_NAME_BYTES;
+        while !result.is_char_boundary(end) {
+            end -= 1;
+        }
+        result.truncate(end);
+        result = result.trim().to_string();
+    }
+    if result.is_empty() || result == "." || result == ".." {
         "Android".to_string()
     } else {
-        trimmed.to_string()
+        result
     }
 }
 
-pub fn is_mount_point(path: &Path) -> bool {
-    match (
-        std::fs::metadata(path),
-        path.parent().map(std::fs::metadata),
-    ) {
-        (Ok(own), Some(Ok(parent))) => own.dev() != parent.dev(),
-        _ => false,
-    }
+pub fn valid_volume_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
 }
 
-async fn force_unmount(path: &Path) {
-    let _ = Command::new("/sbin/umount")
+pub fn mount_points() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut entries: Vec<libc::statfs> = Vec::with_capacity(count as usize);
+    let size = (count as usize * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    let filled = unsafe { libc::getfsstat(entries.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    if filled <= 0 {
+        return Vec::new();
+    }
+    unsafe { entries.set_len((filled as usize).min(count as usize)) };
+    entries
+        .iter()
+        .map(|entry| {
+            let name = unsafe { CStr::from_ptr(entry.f_mntonname.as_ptr()) };
+            PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        })
+        .collect()
+}
+
+pub fn mounted_at(path: &Path) -> bool {
+    mount_points().iter().any(|mount| mount == path)
+}
+
+pub fn mounts_under(base: &Path) -> Vec<PathBuf> {
+    mount_points()
+        .into_iter()
+        .filter(|mount| mount != base && mount.starts_with(base))
+        .collect()
+}
+
+async fn force_unmount(path: &Path) -> bool {
+    match Command::new("/sbin/umount")
         .arg("-f")
         .arg(path)
         .output()
-        .await;
+        .await
+    {
+        Ok(output) if !output.status.success() => {
+            tracing::warn!(
+                "umount -f {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Err(err) => tracing::warn!("umount -f {} failed: {err}", path.display()),
+        _ => {}
+    }
+    !mounted_at(path)
+}
+
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn take(&mut self) -> JoinHandle<()> {
+        self.0.take().expect("server handle already taken")
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub struct Mounter {
     base: PathBuf,
+    rescue_base: PathBuf,
 }
 
 pub struct MountHandle {
-    pub volume_name: String,
     pub mount_point: PathBuf,
     pub fs: ZapFs,
+    pub rescue_dir: PathBuf,
     server: JoinHandle<()>,
     flusher: Flusher,
 }
 
+pub struct Unmounted {
+    pub lost: Vec<String>,
+    pub rescued_to: Option<PathBuf>,
+}
+
 impl Mounter {
-    pub fn new(base: PathBuf) -> Self {
-        Self { base }
+    pub fn new(base: PathBuf, rescue_base: PathBuf) -> Self {
+        Self { base, rescue_base }
     }
 
     pub async fn cleanup_stale(&self) {
+        for mount in mounts_under(&self.base) {
+            force_unmount(&mount).await;
+        }
         let Ok(mut dir) = tokio::fs::read_dir(&self.base).await else {
             return;
         };
         while let Ok(Some(entry)) = dir.next_entry().await {
             let path = entry.path();
-            if is_mount_point(&path) {
-                force_unmount(&path).await;
+            if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+                && meta.is_dir()
+            {
+                let _ = tokio::fs::remove_dir(&path).await;
             }
-            let _ = tokio::fs::remove_dir(&path).await;
         }
     }
 
     pub async fn mount(&self, volume_name: &str, fs: ZapFs) -> Result<MountHandle, MountError> {
-        let mut listener = NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await?;
-        listener.with_export_name(volume_name);
-        let port = listener.get_listen_port();
-        let server = tokio::spawn(async move {
-            let _ = listener.handle_forever().await;
-        });
+        if !valid_volume_name(volume_name) {
+            return Err(MountError::InvalidName(volume_name.to_string()));
+        }
         let mount_point = self.base.join(volume_name);
-        if is_mount_point(&mount_point) {
+        if mounted_at(&mount_point) {
             force_unmount(&mount_point).await;
         }
         tokio::fs::create_dir_all(&mount_point).await?;
+        let mut listener = match NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                let _ = tokio::fs::remove_dir(&mount_point).await;
+                return Err(err.into());
+            }
+        };
+        listener.with_export_name(volume_name);
+        let port = listener.get_listen_port();
+        let mut server = AbortOnDrop(Some(tokio::spawn(async move {
+            let _ = listener.handle_forever().await;
+        })));
         let output = Command::new("/sbin/mount_nfs")
             .arg("-o")
             .arg(format!("{MOUNT_OPTIONS},port={port},mountport={port}"))
             .arg(format!("127.0.0.1:/{volume_name}"))
             .arg(&mount_point)
             .output()
-            .await?;
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(err) => {
+                let _ = tokio::fs::remove_dir(&mount_point).await;
+                return Err(err.into());
+            }
+        };
         if !output.status.success() {
-            server.abort();
             let _ = tokio::fs::remove_dir(&mount_point).await;
             return Err(MountError::MountFailed(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
         let flusher = fs.spawn_flusher();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rescue_dir = self.rescue_base.join(volume_name).join(stamp.to_string());
         Ok(MountHandle {
-            volume_name: volume_name.to_string(),
             mount_point,
             fs,
-            server,
+            rescue_dir,
+            server: server.take(),
             flusher,
         })
     }
 }
 
 impl MountHandle {
-    pub async fn unmount(self, force: bool) -> Vec<String> {
+    pub async fn unmount(self, force: bool) -> Result<Unmounted, (MountHandle, String)> {
         if force {
             self.flusher.abort();
             force_unmount(&self.mount_point).await;
         } else {
-            let ok = Command::new("/sbin/umount")
+            let output = Command::new("/sbin/umount")
                 .arg(&self.mount_point)
                 .output()
-                .await
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !ok {
-                force_unmount(&self.mount_point).await;
+                .await;
+            let failure = match output {
+                Ok(o) if o.status.success() => None,
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    Some(if text.is_empty() {
+                        "in use".to_string()
+                    } else {
+                        text
+                    })
+                }
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(reason) = failure {
+                return Err((self, reason));
             }
             self.flusher.stop().await;
             self.fs.flush_all().await;
         }
         let lost = self.fs.pending_names();
+        let mut rescued_to = None;
+        if !lost.is_empty() {
+            let fs = self.fs.clone();
+            let dest = self.rescue_dir.clone();
+            match tokio::task::spawn_blocking(move || fs.rescue_pending(&dest)).await {
+                Ok(Ok(_)) => rescued_to = Some(self.rescue_dir.clone()),
+                Ok(Err(err)) => tracing::warn!("rescuing pending uploads failed: {err}"),
+                Err(err) => tracing::warn!("rescuing pending uploads failed: {err}"),
+            }
+        }
         self.server.abort();
-        let _ = tokio::fs::remove_dir(&self.mount_point).await;
-        self.fs.clear_cache();
-        lost
+        if mounted_at(&self.mount_point) {
+            tracing::warn!(
+                "{} is still mounted after unmount",
+                self.mount_point.display()
+            );
+        } else {
+            let _ = tokio::fs::remove_dir(&self.mount_point).await;
+            let fs = self.fs.clone();
+            let _ = tokio::task::spawn_blocking(move || fs.clear_cache()).await;
+        }
+        Ok(Unmounted { lost, rescued_to })
     }
 }
 

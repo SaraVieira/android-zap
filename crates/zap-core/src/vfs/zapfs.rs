@@ -113,6 +113,24 @@ impl ZapFs {
         self.inner.writeback.names()
     }
 
+    pub fn rescue_pending(&self, dest: &std::path::Path) -> std::io::Result<usize> {
+        let root = self.inner.root.trim_end_matches('/');
+        let mut count = 0;
+        for (path, temp) in self.inner.writeback.pending_files() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .trim_start_matches('/');
+            let target = dest.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&temp, &target)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn clear_cache(&self) {
         let _ = std::fs::remove_dir_all(&self.inner.cache_dir);
     }

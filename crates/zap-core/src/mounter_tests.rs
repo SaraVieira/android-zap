@@ -9,7 +9,41 @@ fn volume_names_are_safe_for_paths() {
 }
 
 #[test]
+fn dot_names_are_neutralised() {
+    assert_eq!(sanitize_volume_name("."), "Android");
+    assert_eq!(sanitize_volume_name(".."), "Android");
+    assert_eq!(sanitize_volume_name("...x"), "x");
+    assert_eq!(sanitize_volume_name(".hidden"), "hidden");
+}
+
+#[test]
+fn long_names_are_truncated_on_a_char_boundary() {
+    let long = "a".repeat(300);
+    assert_eq!(sanitize_volume_name(&long).len(), 200);
+    let wide = "é".repeat(150);
+    let out = sanitize_volume_name(&wide);
+    assert!(out.len() <= 200);
+    assert!(out.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn only_single_normal_components_are_valid_names() {
+    assert!(valid_volume_name("Pixel 8"));
+    assert!(!valid_volume_name("."));
+    assert!(!valid_volume_name(".."));
+    assert!(!valid_volume_name("a/b"));
+    assert!(!valid_volume_name(""));
+    assert!(!valid_volume_name("/abs"));
+}
+
+#[test]
 fn plain_folder_is_not_a_mount_point() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(!is_mount_point(dir.path()));
+    assert!(!mounted_at(dir.path()));
+    assert!(mounted_at(Path::new("/")));
+}
+
+#[test]
+fn mounts_under_excludes_the_base_itself() {
+    assert!(!mounts_under(Path::new("/")).contains(&PathBuf::from("/")));
 }
