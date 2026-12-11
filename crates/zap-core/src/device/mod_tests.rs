@@ -31,3 +31,26 @@ fn device_status_serializes_for_the_ui() {
         json!({ "kind": "error", "message": "x" })
     );
 }
+
+#[test]
+fn mount_gate_blocks_overlapping_work() {
+    assert_eq!(mount_gate(false, false, &DeviceState::Ready), Gate::Proceed);
+    assert_eq!(
+        mount_gate(true, false, &DeviceState::Ready),
+        Gate::AlreadyMounted
+    );
+    assert_eq!(
+        mount_gate(true, true, &DeviceState::Ready),
+        Gate::AlreadyMounted
+    );
+    assert_eq!(mount_gate(false, true, &DeviceState::Ready), Gate::Busy);
+    assert_eq!(mount_gate(false, false, &DeviceState::Ejecting), Gate::Busy);
+}
+
+#[test]
+fn eject_gate_blocks_overlapping_work() {
+    assert_eq!(eject_gate(true, false), EjectGate::Proceed);
+    assert_eq!(eject_gate(true, true), EjectGate::Busy);
+    assert_eq!(eject_gate(false, true), EjectGate::Busy);
+    assert_eq!(eject_gate(false, false), EjectGate::NotMounted);
+}

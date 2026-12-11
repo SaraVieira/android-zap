@@ -78,6 +78,41 @@ struct Slot {
     fs: Option<Arc<AdbFs>>,
     mount: Option<MountHandle>,
     retry_at: Option<Instant>,
+    busy: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    AlreadyMounted,
+    Busy,
+    Proceed,
+}
+
+fn mount_gate(has_mount: bool, busy: bool, state: &DeviceState) -> Gate {
+    if has_mount {
+        Gate::AlreadyMounted
+    } else if busy || *state == DeviceState::Ejecting {
+        Gate::Busy
+    } else {
+        Gate::Proceed
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EjectGate {
+    NotMounted,
+    Busy,
+    Proceed,
+}
+
+fn eject_gate(has_mount: bool, busy: bool) -> EjectGate {
+    if busy {
+        EjectGate::Busy
+    } else if has_mount {
+        EjectGate::Proceed
+    } else {
+        EjectGate::NotMounted
+    }
 }
 
 #[derive(Clone)]
@@ -196,6 +231,7 @@ impl DeviceManager {
                         fs: None,
                         mount: None,
                         retry_at: None,
+                        busy: false,
                     };
                     slots.insert(candidate.key.clone(), slot);
                     match candidate.kind {
@@ -355,15 +391,16 @@ impl DeviceManager {
 
     pub async fn mount(&self, id: &str) -> Result<(), String> {
         let (name, fs) = {
-            let slots = self.slots.lock().await;
-            let slot = slots.get(id).ok_or("Unknown device")?;
-            if slot.mount.is_some() {
-                return Ok(());
+            let mut slots = self.slots.lock().await;
+            let slot = slots.get_mut(id).ok_or("Unknown device")?;
+            match mount_gate(slot.mount.is_some(), slot.busy, &slot.state) {
+                Gate::AlreadyMounted => return Ok(()),
+                Gate::Busy => return Err("Device is busy".to_string()),
+                Gate::Proceed => {}
             }
-            (
-                slot.name.clone(),
-                slot.fs.clone().ok_or("Device is not connected")?,
-            )
+            let fs = slot.fs.clone().ok_or("Device is not connected")?;
+            slot.busy = true;
+            (slot.name.clone(), fs)
         };
         let device_fs: Arc<dyn DeviceFs> = fs;
         let options = ZapFsOptions {
@@ -381,6 +418,9 @@ impl DeviceManager {
             Err(e) => Err(e.to_string()),
         };
         let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get_mut(id) {
+            slot.busy = false;
+        }
         let outcome = match (slots.get_mut(id), result) {
             (Some(slot), Ok(handle)) => {
                 let mount_point = handle.mount_point.clone();
@@ -416,9 +456,15 @@ impl DeviceManager {
             let Some(slot) = slots.get_mut(id) else {
                 return Ok(Vec::new());
             };
+            match eject_gate(slot.mount.is_some(), slot.busy) {
+                EjectGate::NotMounted => return Ok(Vec::new()),
+                EjectGate::Busy => return Err("Device is busy".to_string()),
+                EjectGate::Proceed => {}
+            }
             let Some(handle) = slot.mount.take() else {
                 return Ok(Vec::new());
             };
+            slot.busy = true;
             let previous = std::mem::replace(&mut slot.state, DeviceState::Ejecting);
             let name = slot.name.clone();
             self.publish(&slots);
@@ -426,6 +472,9 @@ impl DeviceManager {
         };
         let result = handle.unmount(false).await;
         let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get_mut(id) {
+            slot.busy = false;
+        }
         let outcome = match result {
             Ok(done) => {
                 if let Some(slot) = slots.get_mut(id) {
