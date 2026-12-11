@@ -26,3 +26,4 @@ dist-ssr
 /target
 /app-icon.png
 .DS_Store
+__pycache__/
