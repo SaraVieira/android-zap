@@ -1,5 +1,5 @@
 use crate::transport::parent_and_name;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -26,6 +26,14 @@ struct Pending {
 struct State {
     pending: HashMap<String, Pending>,
     in_flight: HashMap<String, u64>,
+    tombstones: HashSet<String>,
+}
+
+fn under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct WriteBack {
@@ -101,12 +109,10 @@ impl WriteBack {
             last_write: Instant::now(),
             generation: self.next(),
         };
-        let old = self
-            .state
-            .lock()
-            .unwrap()
-            .pending
-            .insert(path.to_string(), pending);
+        let mut state = self.state.lock().unwrap();
+        state.tombstones.remove(path);
+        let old = state.pending.insert(path.to_string(), pending);
+        drop(state);
         if let Some(old) = old {
             let _ = std::fs::remove_file(old.temp);
         }
@@ -185,6 +191,13 @@ impl WriteBack {
         }
         let prefix = format!("{from}/");
         let mut state = self.state.lock().unwrap();
+        let orphaned: Vec<String> = state
+            .in_flight
+            .keys()
+            .filter(|k| under(k, from))
+            .cloned()
+            .collect();
+        state.tombstones.extend(orphaned);
         let all = &mut state.pending;
         if let Some(old) = all.remove(to) {
             let _ = std::fs::remove_file(old.temp);
@@ -203,8 +216,24 @@ impl WriteBack {
     }
 
     pub fn discard(&self, path: &str) {
-        if let Some(pending) = self.state.lock().unwrap().pending.remove(path) {
-            let _ = std::fs::remove_file(pending.temp);
+        let mut state = self.state.lock().unwrap();
+        let orphaned: Vec<String> = state
+            .in_flight
+            .keys()
+            .filter(|k| under(k, path))
+            .cloned()
+            .collect();
+        state.tombstones.extend(orphaned);
+        let doomed: Vec<String> = state
+            .pending
+            .keys()
+            .filter(|k| under(k, path))
+            .cloned()
+            .collect();
+        for key in doomed {
+            if let Some(pending) = state.pending.remove(&key) {
+                let _ = std::fs::remove_file(pending.temp);
+            }
         }
     }
 
@@ -218,7 +247,9 @@ impl WriteBack {
 
     fn take(&self, ready: impl Fn(&Pending) -> bool) -> Vec<DueItem> {
         let mut guard = self.state.lock().unwrap();
-        let State { pending, in_flight } = &mut *guard;
+        let State {
+            pending, in_flight, ..
+        } = &mut *guard;
         let mut items = Vec::new();
         for (path, p) in pending.iter() {
             if !in_flight.contains_key(path) && ready(p) {
@@ -237,11 +268,9 @@ impl WriteBack {
         self.state.lock().unwrap().in_flight.contains_key(path)
     }
 
-    pub fn complete(&self, item: &DueItem) {
+    pub fn complete(&self, item: &DueItem) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.in_flight.get(&item.path) == Some(&item.generation) {
-            state.in_flight.remove(&item.path);
-        }
+        let orphaned = Self::release(&mut state, item);
         let unchanged = state
             .pending
             .get(&item.path)
@@ -249,12 +278,20 @@ impl WriteBack {
         if unchanged && let Some(pending) = state.pending.remove(&item.path) {
             let _ = std::fs::remove_file(pending.temp);
         }
+        orphaned
     }
 
-    pub fn failed(&self, item: &DueItem) {
+    pub fn failed(&self, item: &DueItem) -> bool {
         let mut state = self.state.lock().unwrap();
+        Self::release(&mut state, item)
+    }
+
+    fn release(state: &mut State, item: &DueItem) -> bool {
         if state.in_flight.get(&item.path) == Some(&item.generation) {
             state.in_flight.remove(&item.path);
+            state.tombstones.remove(&item.path)
+        } else {
+            false
         }
     }
 }

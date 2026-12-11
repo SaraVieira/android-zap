@@ -163,3 +163,57 @@ fn failed_write_still_invalidates_in_flight_generation() {
     wb.complete(&item);
     assert!(wb.is_pending("/a"));
 }
+
+#[test]
+fn discard_of_in_flight_path_orphans_the_upload() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    wb.discard("/a");
+    assert!(wb.complete(&item));
+    wb.create_empty("/a").unwrap();
+    let fresh = wb.due(Instant::now()).remove(0);
+    assert!(!wb.complete(&fresh));
+}
+
+#[test]
+fn rename_of_in_flight_subtree_orphans_the_old_upload() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/D/a").unwrap();
+    let old = wb.due(Instant::now()).remove(0);
+    wb.rename("/D", "/E");
+    assert!(wb.complete(&old));
+    let next = wb.due(Instant::now()).remove(0);
+    assert_eq!(next.path, "/E/a");
+}
+
+#[test]
+fn recreating_a_path_clears_its_tombstone() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    wb.discard("/a");
+    wb.create_empty("/a").unwrap();
+    assert!(!wb.complete(&item));
+}
+
+#[test]
+fn discard_removes_subtree_only() {
+    let (_d, wb) = writeback(1000);
+    wb.create_empty("/D/x").unwrap();
+    wb.create_empty("/D/y/z").unwrap();
+    wb.create_empty("/D2/x").unwrap();
+    wb.discard("/D");
+    assert!(!wb.is_pending("/D/x"));
+    assert!(!wb.is_pending("/D/y/z"));
+    assert!(wb.is_pending("/D2/x"));
+}
+
+#[test]
+fn failed_reports_orphaned_upload() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    wb.discard("/a");
+    assert!(wb.failed(&item));
+}
