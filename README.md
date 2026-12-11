@@ -12,6 +12,20 @@ USB cable and it shows up in Finder as a drive named after the phone. Drag files
 - macOS 13 or later
 - Android 8 or later with **USB debugging** turned on (the app walks you through it)
 
+## Install
+
+1. Download `Android-ZAP-<version>-universal.dmg` from the latest
+   [release](https://github.com/SaraVieira/android-zap/releases/latest).
+2. Open it and drag **Android ZAP** to Applications.
+3. The app isn't notarized by Apple, so the first time you open it macOS asks you to allow it:
+   right-click the app → **Open**, or go to System Settings → Privacy & Security → **Open Anyway**.
+
+## Releases
+
+Releases are automatic. Every push to `main` updates a "release" pull request with a changelog
+built from conventional commit messages (`feat:`, `fix:`). Merging that pull request bumps the
+version, tags it, publishes a GitHub Release and attaches a universal (Apple Silicon + Intel) DMG.
+
 ## Build from source
 
     pnpm install
