@@ -86,6 +86,9 @@ pub trait DeviceFs: Send + Sync + 'static {
     async fn remove_file(&self, path: &str) -> FsResult<()>;
     async fn remove_dir(&self, path: &str) -> FsResult<()>;
     async fn rename(&self, from: &str, to: &str) -> FsResult<()>;
+    async fn media_scan(&self, _paths: &[String]) -> FsResult<()> {
+        Ok(())
+    }
 }
 
 pub fn join(parent: &str, name: &str) -> String {

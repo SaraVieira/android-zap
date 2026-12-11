@@ -6,4 +6,4 @@ pub mod reads;
 pub mod writeback;
 mod zapfs;
 
-pub use zapfs::{Flusher, ZapFs, ZapFsOptions};
+pub use zapfs::{Flusher, ScanDebounce, ZapFs, ZapFsOptions};

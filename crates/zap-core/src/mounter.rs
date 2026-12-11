@@ -256,7 +256,7 @@ impl MountHandle {
     }
 
     async fn unmount_with(
-        self,
+        mut self,
         force: bool,
         flush_deadline: Option<Duration>,
     ) -> Result<Unmounted, (MountHandle, String)> {
@@ -283,9 +283,10 @@ impl MountHandle {
             if let Some(reason) = failure {
                 return Err((self, reason));
             }
+            let (fs, flusher) = (&self.fs, &mut self.flusher);
             let flush = async {
-                self.flusher.stop().await;
-                self.fs.flush_all().await;
+                fs.flush_all().await;
+                flusher.stop().await;
             };
             match flush_deadline {
                 None => flush.await,
@@ -295,6 +296,7 @@ impl MountHandle {
                             "flushing {} timed out; rescuing pending uploads",
                             self.mount_point.display()
                         );
+                        self.flusher.abort();
                     }
                 }
             }
