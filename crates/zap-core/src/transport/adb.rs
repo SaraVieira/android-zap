@@ -1,22 +1,103 @@
-use super::parse::{classify_stderr, parse_stat_output, shell_quote};
+use super::parse::{classify_stderr, parse_stat_line, shell_quote};
 use super::{DeviceFs, Entry, FsError, FsResult, ProgressWriter, Transfer};
 use adb_client::usb::ADBUSBDevice;
 use adb_client::{ADBDeviceExt, RustADBError};
 use async_trait::async_trait;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) fn list_command(path: &str) -> String {
+const STATUS_MARKER: &[u8] = b"\n__ZAP_RC=";
+const TEMP_SUFFIX: &str = ".zap-part";
+
+pub(crate) fn with_status(command: &str) -> String {
+    format!("({command}) 2>&1; printf '\\n__ZAP_RC=%d\\n' $?")
+}
+
+pub(crate) fn split_status(out: &[u8]) -> (Vec<u8>, Option<i32>) {
+    let Some(pos) = out
+        .windows(STATUS_MARKER.len())
+        .rposition(|w| w == STATUS_MARKER)
+    else {
+        return (out.to_vec(), None);
+    };
+    let code = std::str::from_utf8(&out[pos + STATUS_MARKER.len()..])
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    match code {
+        Some(code) => (out[..pos].to_vec(), Some(code)),
+        None => (out.to_vec(), None),
+    }
+}
+
+pub(crate) fn split_range_status(out: &[u8]) -> Option<(Vec<u8>, i32)> {
+    let split = out.len().checked_sub(3)?;
+    let code = std::str::from_utf8(&out[split..]).ok()?;
+    if !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((out[..split].to_vec(), code.parse().ok()?))
+}
+
+pub(crate) fn dd_range_command(path: &str, offset: u64, len: u32) -> String {
     format!(
-        "find {} -mindepth 1 -maxdepth 1 -exec stat -c '%f %s %Y %n' {{}} +",
+        "dd if={} bs=65536 iflag=skip_bytes,count_bytes skip={offset} count={len} status=none 2>/dev/null; printf '%03d' $?",
         shell_quote(path)
     )
 }
 
-pub(crate) fn read_range_command(path: &str, offset: u64, len: u32) -> String {
+pub(crate) fn tail_range_command(path: &str, offset: u64, len: u32) -> String {
     format!(
-        "dd if={} bs=65536 iflag=skip_bytes,count_bytes skip={offset} count={len} status=none",
+        "tail -c +{} {} 2>/dev/null | head -c {len}; printf '%03d' $?",
+        offset + 1,
+        shell_quote(path)
+    )
+}
+
+pub(crate) fn rename_script(from: &str, to: &str) -> String {
+    let (f, t) = (shell_quote(from), shell_quote(to));
+    format!(
+        "if [ -d {t} ]; then if [ -d {f} ]; then rmdir {t} 2>/dev/null || exit 22; else exit 21; fi; elif [ -e {t} ] && [ -d {f} ]; then exit 23; fi; mv -f {f} {t}"
+    )
+}
+
+pub(crate) fn rename_error(code: i32, body: &str) -> FsError {
+    match code {
+        21 => FsError::Other("is a directory".into()),
+        22 => FsError::NotEmpty,
+        23 => FsError::Other("not a directory".into()),
+        _ => classify_stderr(body),
+    }
+}
+
+pub(crate) fn temp_path(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/.{name}{TEMP_SUFFIX}"),
+        None => format!(".{path}{TEMP_SUFFIX}"),
+    }
+}
+
+pub(crate) fn parse_list(out: &[u8]) -> Vec<Entry> {
+    out.split(|b| *b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(parse_stat_line)
+        .filter(|e| !e.name.ends_with(TEMP_SUFFIX))
+        .collect()
+}
+
+pub(crate) fn list_result(body: &[u8], code: i32) -> FsResult<Vec<Entry>> {
+    let entries = parse_list(body);
+    if code != 0 && entries.is_empty() {
+        return Err(classify_stderr(&String::from_utf8_lossy(body)));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn list_command(path: &str) -> String {
+    format!(
+        "find -H {} -mindepth 1 -maxdepth 1 -exec stat -c '%f %s %Y %n' {{}} +",
         shell_quote(path)
     )
 }
@@ -24,25 +105,31 @@ pub(crate) fn read_range_command(path: &str, offset: u64, len: u32) -> String {
 pub(crate) fn map_adb(e: RustADBError) -> FsError {
     match e {
         RustADBError::ADBRequestFailed(message) => classify_stderr(&message),
-        RustADBError::IOError(_) | RustADBError::UsbError(_) => FsError::Disconnected,
+        RustADBError::IOError(io) => match io.kind() {
+            ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof => FsError::Disconnected,
+            _ => FsError::Other(io.to_string()),
+        },
+        RustADBError::UsbError(_) => FsError::Disconnected,
+        RustADBError::UnknownResponseType(message) if message.contains("does not exist") => {
+            FsError::NotFound
+        }
         other => FsError::Other(other.to_string()),
     }
 }
 
-struct ShellOutput {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    code: Option<u8>,
-}
-
 pub struct AdbFs {
     device: Arc<ADBUSBDevice>,
+    tail_fallback: AtomicBool,
 }
 
 impl AdbFs {
     pub fn new(device: ADBUSBDevice) -> Self {
         Self {
             device: Arc::new(device),
+            tail_fallback: AtomicBool::new(false),
         }
     }
 
@@ -57,59 +144,102 @@ impl AdbFs {
             .map_err(|e| FsError::Other(e.to_string()))?
     }
 
-    async fn shell(&self, command: String) -> FsResult<ShellOutput> {
+    async fn shell(&self, command: String) -> FsResult<Vec<u8>> {
         self.blocking(move |device| {
             let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let code = device
-                .shell_command(&command, Some(&mut stdout), Some(&mut stderr))
+            device
+                .shell_command(&command, Some(&mut stdout), None)
                 .map_err(map_adb)?;
-            Ok(ShellOutput {
-                stdout,
-                stderr,
-                code,
-            })
+            Ok(stdout)
         })
         .await
     }
 
-    async fn run(&self, command: String) -> FsResult<Vec<u8>> {
-        let out = self.shell(command).await?;
-        let failed = match out.code {
-            Some(code) => code != 0,
-            None => !out.stderr.is_empty(),
-        };
-        if failed {
-            return Err(classify_stderr(&String::from_utf8_lossy(&out.stderr)));
+    async fn run_raw(&self, command: &str) -> FsResult<(Vec<u8>, i32)> {
+        let out = self.shell(with_status(command)).await?;
+        match split_status(&out) {
+            (body, Some(code)) => Ok((body, code)),
+            (_, None) => Err(FsError::Disconnected),
         }
-        Ok(out.stdout)
+    }
+
+    async fn run(&self, command: &str) -> FsResult<Vec<u8>> {
+        let (body, code) = self.run_raw(command).await?;
+        if code != 0 {
+            return Err(classify_stderr(&String::from_utf8_lossy(&body)));
+        }
+        Ok(body)
+    }
+
+    async fn range_raw(&self, command: String) -> FsResult<(Vec<u8>, i32)> {
+        let out = self.shell(command).await?;
+        split_range_status(&out).ok_or(FsError::Disconnected)
     }
 
     pub async fn model(&self) -> FsResult<String> {
-        let out = self.run("getprop ro.product.model".to_string()).await?;
+        let out = self.run("getprop ro.product.model").await?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    async fn push_verified(&self, src: &Path, path: &str, temp: &str) -> FsResult<()> {
+        let expected = std::fs::metadata(src)?.len();
+        let (src, remote) = (src.to_path_buf(), temp.to_string());
+        self.blocking(move |device| {
+            let mut input = File::open(&src)?;
+            device.push(&mut input, &remote).map_err(map_adb)
+        })
+        .await?;
+        let out = self
+            .run(&format!("stat -c %s {}", shell_quote(temp)))
+            .await?;
+        let actual = String::from_utf8_lossy(&out).trim().parse::<u64>().ok();
+        if actual != Some(expected) {
+            return Err(FsError::Other("upload incomplete".into()));
+        }
+        self.rename(temp, path).await
     }
 }
 
 #[async_trait]
 impl DeviceFs for AdbFs {
     async fn list(&self, path: &str) -> FsResult<Vec<Entry>> {
-        let out = self.run(list_command(path)).await?;
-        Ok(parse_stat_output(&String::from_utf8_lossy(&out)))
+        let (body, code) = self.run_raw(&list_command(path)).await?;
+        list_result(&body, code)
     }
 
     async fn stat(&self, path: &str) -> FsResult<Entry> {
         let out = self
-            .run(format!("stat -c '%f %s %Y %n' {}", shell_quote(path)))
+            .run(&format!("stat -c '%f %s %Y %n' {}", shell_quote(path)))
             .await?;
-        parse_stat_output(&String::from_utf8_lossy(&out))
-            .into_iter()
-            .next()
-            .ok_or(FsError::NotFound)
+        parse_list(&out).into_iter().next().ok_or(FsError::NotFound)
     }
 
     async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
-        self.run(read_range_command(path, offset, len)).await
+        let mut dd_failed = false;
+        if !self.tail_fallback.load(Ordering::Relaxed) {
+            let (body, code) = self.range_raw(dd_range_command(path, offset, len)).await?;
+            if code == 0 {
+                return Ok(body);
+            }
+            dd_failed = true;
+        }
+        let (body, code) = self
+            .range_raw(tail_range_command(path, offset, len))
+            .await?;
+        if code == 0 && (len == 0 || !body.is_empty()) {
+            if dd_failed {
+                self.tail_fallback.store(true, Ordering::Relaxed);
+            }
+            return Ok(body);
+        }
+        self.stat(path).await?;
+        if code == 0 {
+            if dd_failed {
+                self.tail_fallback.store(true, Ordering::Relaxed);
+            }
+            return Ok(body);
+        }
+        Err(FsError::Other(format!("read failed with status {code}")))
     }
 
     async fn pull_to(&self, path: &str, dest: &Path, transfer: Arc<Transfer>) -> FsResult<()> {
@@ -122,36 +252,41 @@ impl DeviceFs for AdbFs {
     }
 
     async fn push_from(&self, src: &Path, path: &str) -> FsResult<()> {
-        let (src, path) = (src.to_path_buf(), path.to_string());
-        self.blocking(move |device| {
-            let mut input = File::open(&src)?;
-            device.push(&mut input, &path).map_err(map_adb)
-        })
-        .await
+        let temp = temp_path(path);
+        let result = self.push_verified(src, path, &temp).await;
+        if result.is_err() {
+            let _ = self.run(&format!("rm -f {}", shell_quote(&temp))).await;
+        }
+        result
     }
 
     async fn mkdir(&self, path: &str) -> FsResult<()> {
-        self.run(format!("mkdir {}", shell_quote(path)))
+        self.run(&format!("mkdir {}", shell_quote(path)))
             .await
             .map(|_| ())
     }
 
     async fn remove_file(&self, path: &str) -> FsResult<()> {
-        self.run(format!("rm {}", shell_quote(path)))
+        self.run(&format!("rm {}", shell_quote(path)))
             .await
             .map(|_| ())
     }
 
     async fn remove_dir(&self, path: &str) -> FsResult<()> {
-        self.run(format!("rmdir {}", shell_quote(path)))
+        self.run(&format!("rmdir {}", shell_quote(path)))
             .await
             .map(|_| ())
     }
 
     async fn rename(&self, from: &str, to: &str) -> FsResult<()> {
-        self.run(format!("mv -f {} {}", shell_quote(from), shell_quote(to)))
-            .await
-            .map(|_| ())
+        if from == to {
+            return Ok(());
+        }
+        let (body, code) = self.run_raw(&rename_script(from, to)).await?;
+        if code != 0 {
+            return Err(rename_error(code, &String::from_utf8_lossy(&body)));
+        }
+        Ok(())
     }
 }
 
