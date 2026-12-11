@@ -29,7 +29,7 @@ struct State {
     tombstones: HashSet<String>,
 }
 
-fn under(path: &str, root: &str) -> bool {
+pub(crate) fn under(path: &str, root: &str) -> bool {
     path == root
         || path
             .strip_prefix(root)
@@ -101,6 +101,14 @@ impl WriteBack {
     }
 
     pub fn adopt(&self, path: &str, temp: PathBuf) -> io::Result<()> {
+        self.insert(path, temp, true).map(|_| ())
+    }
+
+    pub fn adopt_if_absent(&self, path: &str, temp: PathBuf) -> io::Result<bool> {
+        self.insert(path, temp, false)
+    }
+
+    fn insert(&self, path: &str, temp: PathBuf, replace: bool) -> io::Result<bool> {
         let size = std::fs::metadata(&temp)?.len();
         let pending = Pending {
             temp,
@@ -110,13 +118,18 @@ impl WriteBack {
             generation: self.next(),
         };
         let mut state = self.state.lock().unwrap();
+        if !replace && state.pending.contains_key(path) {
+            drop(state);
+            let _ = std::fs::remove_file(pending.temp);
+            return Ok(false);
+        }
         state.tombstones.remove(path);
         let old = state.pending.insert(path.to_string(), pending);
         drop(state);
         if let Some(old) = old {
             let _ = std::fs::remove_file(old.temp);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn touch(pending: &mut Pending, generation: u64) {

@@ -239,3 +239,16 @@ fn pending_under_excludes_the_path_itself() {
     assert!(!wb.pending_under("/D/x/y"));
     assert!(!wb.pending_under("/D2"));
 }
+
+#[test]
+fn adopt_if_absent_keeps_existing_pending_content() {
+    let (_d, wb) = writeback(1000);
+    let first = wb.new_temp_path();
+    std::fs::write(&first, b"pulled").unwrap();
+    assert!(wb.adopt_if_absent("/sdcard/a", first).unwrap());
+    let second = wb.new_temp_path();
+    std::fs::write(&second, b"late").unwrap();
+    assert!(!wb.adopt_if_absent("/sdcard/a", second.clone()).unwrap());
+    assert!(!second.exists());
+    assert_eq!(wb.read("/sdcard/a", 0, 100).unwrap().unwrap().0, b"pulled");
+}

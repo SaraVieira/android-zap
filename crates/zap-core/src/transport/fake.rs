@@ -24,6 +24,7 @@ pub struct FakeDeviceFs {
     pull_delay: Mutex<Option<Duration>>,
     pub list_calls: AtomicUsize,
     pub push_calls: AtomicUsize,
+    pub read_range_calls: AtomicUsize,
 }
 
 impl FakeDeviceFs {
@@ -130,6 +131,7 @@ impl DeviceFs for FakeDeviceFs {
     }
 
     async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
+        self.read_range_calls.fetch_add(1, Ordering::SeqCst);
         self.check(path)?;
         let data = self.file_data(path)?;
         let start = (offset as usize).min(data.len());

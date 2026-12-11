@@ -300,6 +300,12 @@ async fn readdir_pages_with_cookies() {
     let second = s.fs.readdir(ROOT_ID, cookie, 10).await.unwrap();
     assert!(second.end);
     assert_eq!(first.entries.len() + second.entries.len(), 7);
+    let first_names = names(&first.entries);
+    assert!(
+        names(&second.entries)
+            .iter()
+            .all(|n| !first_names.contains(n))
+    );
     assert!(matches!(
         s.fs.readdir(ROOT_ID, 999_999, 10).await,
         Err(nfsstat3::NFS3ERR_BAD_COOKIE)
@@ -323,4 +329,208 @@ async fn large_reads_use_background_download() {
         }
     }
     assert_eq!(out, data);
+    assert!(s.fake.read_range_calls.load(Ordering::SeqCst) <= 2);
+}
+
+#[tokio::test]
+async fn size_changes_and_writes_on_a_directory_are_refused() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    let truncated = s.fs.setattr(dcim, sattr(Some(0))).await;
+    assert!(matches!(truncated, Err(nfsstat3::NFS3ERR_ISDIR)));
+    assert!(matches!(
+        s.fs.write(dcim, 0, b"x").await,
+        Err(nfsstat3::NFS3ERR_ISDIR)
+    ));
+    assert!(matches!(
+        s.fs.getattr(dcim).await.unwrap().ftype,
+        ftype3::NF3DIR
+    ));
+    assert_eq!(s.fs.pending_uploads(), 0);
+}
+
+#[tokio::test]
+async fn create_over_a_directory_is_refused() {
+    let s = setup();
+    let created = s.fs.create(ROOT_ID, &name("DCIM"), sattr(None)).await;
+    assert!(matches!(created, Err(nfsstat3::NFS3ERR_EXIST)));
+    let dcim = s.fs.lookup(ROOT_ID, &name("DCIM")).await.unwrap();
+    assert!(matches!(
+        s.fs.getattr(dcim).await.unwrap().ftype,
+        ftype3::NF3DIR
+    ));
+    assert_eq!(s.fs.pending_uploads(), 0);
+}
+
+#[tokio::test]
+async fn dir_renamed_over_cached_empty_dir() {
+    let s = setup();
+    s.fake.add_dir("/sdcard/Empty");
+    let empty = s.fs.lookup(ROOT_ID, &name("Empty")).await.unwrap();
+    s.fs.readdir(empty, 0, 10).await.unwrap();
+    s.fs.rename(ROOT_ID, &name("DCIM"), ROOT_ID, &name("Empty"))
+        .await
+        .unwrap();
+    let moved = s.fs.lookup(ROOT_ID, &name("Empty")).await.unwrap();
+    assert!(
+        s.fs.lookup(moved, &name("a.jpg")).await.is_ok(),
+        "stale listing for rename target"
+    );
+}
+
+#[tokio::test]
+async fn invalid_child_names_are_rejected() {
+    let s = setup();
+    let (dcim, file) = dcim_and_file(&s).await;
+    for bad in ["..", ".", "", "a/b", "a\0b"] {
+        let created = s.fs.create(dcim, &name(bad), sattr(None)).await;
+        assert!(matches!(created, Err(nfsstat3::NFS3ERR_INVAL)), "{bad:?}");
+    }
+    let renamed = s.fs.rename(dcim, &name("a.jpg"), dcim, &name("..")).await;
+    assert!(matches!(renamed, Err(nfsstat3::NFS3ERR_INVAL)));
+    assert!(matches!(
+        s.fs.mkdir(ROOT_ID, &name("..")).await,
+        Err(nfsstat3::NFS3ERR_INVAL)
+    ));
+    assert!(matches!(
+        s.fs.lookup(file, &name("x")).await,
+        Err(nfsstat3::NFS3ERR_NOTDIR)
+    ));
+    assert!(matches!(
+        s.fs.readdir(file, 0, 10).await,
+        Err(nfsstat3::NFS3ERR_NOTDIR)
+    ));
+}
+
+#[tokio::test]
+async fn truncate_to_the_current_size_is_a_no_op() {
+    let s = setup();
+    let (_, file) = dcim_and_file(&s).await;
+    assert_eq!(s.fs.setattr(file, sattr(Some(8))).await.unwrap().size, 8);
+    assert_eq!(s.fs.pending_uploads(), 0);
+    assert!(s.fs.flush_all().await.is_empty());
+    assert_eq!(s.fake.push_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn slow_first_write_asks_client_to_retry() {
+    let s = setup();
+    let (_, file) = dcim_and_file(&s).await;
+    s.fake.set_pull_delay(Some(Duration::from_millis(2500)));
+    assert!(matches!(
+        s.fs.write(file, 0, b"JPEG").await,
+        Err(nfsstat3::NFS3ERR_JUKEBOX)
+    ));
+    assert_eq!(s.fs.write(file, 0, b"JPEG").await.unwrap().size, 8);
+    assert!(s.fs.flush_all().await.is_empty());
+    assert_eq!(s.fake.file("/sdcard/DCIM/a.jpg").unwrap(), b"JPEGdata");
+}
+
+mod slow_device {
+    use super::*;
+    use crate::transport::{DeviceFs, Entry, FsResult, Transfer};
+    use async_trait::async_trait;
+    use std::path::Path;
+    use tokio::sync::Notify;
+
+    struct Slow {
+        inner: Arc<FakeDeviceFs>,
+        in_rename: Notify,
+        go: Notify,
+        gate_rename: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl DeviceFs for Slow {
+        async fn list(&self, p: &str) -> FsResult<Vec<Entry>> {
+            self.inner.list(p).await
+        }
+        async fn stat(&self, p: &str) -> FsResult<Entry> {
+            self.inner.stat(p).await
+        }
+        async fn read_range(&self, p: &str, o: u64, l: u32) -> FsResult<Vec<u8>> {
+            self.inner.read_range(p, o, l).await
+        }
+        async fn pull_to(&self, p: &str, d: &Path, t: Arc<Transfer>) -> FsResult<()> {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            self.inner.pull_to(p, d, t).await
+        }
+        async fn push_from(&self, s: &Path, p: &str) -> FsResult<()> {
+            self.inner.push_from(s, p).await
+        }
+        async fn mkdir(&self, p: &str) -> FsResult<()> {
+            self.inner.mkdir(p).await
+        }
+        async fn remove_file(&self, p: &str) -> FsResult<()> {
+            self.inner.remove_file(p).await
+        }
+        async fn remove_dir(&self, p: &str) -> FsResult<()> {
+            self.inner.remove_dir(p).await
+        }
+        async fn rename(&self, f: &str, t: &str) -> FsResult<()> {
+            if self.gate_rename.load(Ordering::SeqCst) {
+                self.in_rename.notify_one();
+                self.go.notified().await;
+            }
+            self.inner.rename(f, t).await
+        }
+    }
+
+    fn slow_setup() -> (tempfile::TempDir, Arc<FakeDeviceFs>, Arc<Slow>, ZapFs) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeDeviceFs::new("/sdcard"));
+        fake.add_file("/sdcard/doc.txt", b"0000000000");
+        let slow = Arc::new(Slow {
+            inner: fake.clone(),
+            in_rename: Notify::new(),
+            go: Notify::new(),
+            gate_rename: false.into(),
+        });
+        let options = ZapFsOptions {
+            root: "/sdcard".into(),
+            cache_dir: dir.path().to_path_buf(),
+            writeback_delay: Duration::from_millis(0),
+            listing_ttl: Duration::from_secs(60),
+        };
+        let fs = ZapFs::new(slow.clone(), options).unwrap();
+        (dir, fake, slow, fs)
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_writes_to_existing_file() {
+        let (_d, fake, _slow, fs) = slow_setup();
+        let id = fs.lookup(ROOT_ID, &name("doc.txt")).await.unwrap();
+        let (a, b) = tokio::join!(fs.write(id, 0, b"AA"), fs.write(id, 8, b"BB"));
+        a.unwrap();
+        b.unwrap();
+        fs.flush_all().await;
+        assert_eq!(fake.file("/sdcard/doc.txt").unwrap(), b"AA000000BB");
+    }
+
+    #[tokio::test]
+    async fn flusher_waits_for_a_rename_over_a_pending_file() {
+        let (_d, fake, slow, fs) = slow_setup();
+        fake.add_file("/sdcard/new.txt", b"NEWCONTENT");
+        let id = fs.lookup(ROOT_ID, &name("doc.txt")).await.unwrap();
+        fs.write(id, 0, b"OLD").await.unwrap();
+        slow.gate_rename.store(true, Ordering::SeqCst);
+        let fs2 = fs.clone();
+        let renaming = tokio::spawn(async move {
+            fs2.rename(ROOT_ID, &name("new.txt"), ROOT_ID, &name("doc.txt"))
+                .await
+        });
+        slow.in_rename.notified().await;
+        let fs3 = fs.clone();
+        let picking = tokio::spawn(async move { fs3.take_idle().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        slow.go.notify_one();
+        renaming.await.unwrap().unwrap();
+        let items = picking.await.unwrap();
+        fs.push_items(items).await;
+        assert_eq!(fake.file("/sdcard/doc.txt"), Some(b"NEWCONTENT".to_vec()));
+    }
 }

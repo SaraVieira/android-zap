@@ -3,20 +3,23 @@ use super::cache::MetaCache;
 use super::ids::{IdMap, ROOT_ID};
 use super::junk::{Overlay, OverlayError, is_junk_name, is_junk_path};
 use super::reads::Downloads;
-use super::writeback::{DueItem, WriteBack};
+use super::writeback::{DueItem, WriteBack, under};
 use crate::transport::{DeviceFs, Entry, EntryKind, FsError, Transfer, join, parent_and_name};
 use async_trait::async_trait;
 use nfsserve::nfs::{fattr3, fileid3, filename3, nfspath3, nfsstat3, sattr3, set_size3};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 const STREAM_THRESHOLD: u64 = 1 << 20;
 const AHEAD_WINDOW: u64 = 16 << 20;
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(20);
+const PULL_WAIT: Duration = Duration::from_secs(2);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct ZapFsOptions {
@@ -47,9 +50,17 @@ pub struct ZapFs {
     inner: Arc<Inner>,
 }
 
+type PullResult = Option<Result<(), nfsstat3>>;
+
+struct PullJob {
+    result: watch::Receiver<PullResult>,
+    cancelled: AtomicBool,
+}
+
 struct Inner {
     fs: Arc<dyn DeviceFs>,
     root: String,
+    root_mtime: u32,
     cache_dir: PathBuf,
     ids: IdMap,
     cache: MetaCache,
@@ -57,6 +68,22 @@ struct Inner {
     writeback: WriteBack,
     downloads: Downloads,
     owner: Owner,
+    pulls: Mutex<HashMap<String, Arc<PullJob>>>,
+    ns: tokio::sync::Mutex<()>,
+}
+
+impl Inner {
+    fn adopt_pulled(&self, job: &PullJob, path: &str, temp: PathBuf) -> Result<(), nfsstat3> {
+        let _pulls = self.pulls.lock().unwrap();
+        if job.cancelled.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(nfsstat3::NFS3ERR_NOENT);
+        }
+        self.writeback
+            .adopt_if_absent(path, temp)
+            .map(|_| ())
+            .map_err(io_err)
+    }
 }
 
 fn to_nfs(e: FsError) -> nfsstat3 {
@@ -86,6 +113,17 @@ fn name_of(f: &filename3) -> Result<String, nfsstat3> {
         .map_err(|_| nfsstat3::NFS3ERR_INVAL)
 }
 
+fn now_secs() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+fn is_dir(entry: &Result<Entry, nfsstat3>) -> bool {
+    matches!(entry, Ok(e) if e.kind == EntryKind::Dir)
+}
+
 impl ZapFs {
     pub fn new(fs: Arc<dyn DeviceFs>, opts: ZapFsOptions) -> std::io::Result<Self> {
         let _ = std::fs::remove_dir_all(&opts.cache_dir);
@@ -96,8 +134,11 @@ impl ZapFs {
             writeback: WriteBack::new(opts.cache_dir.join("uploads"), opts.writeback_delay)?,
             downloads: Downloads::new(opts.cache_dir.join("downloads"))?,
             owner: Owner::current(),
+            root_mtime: now_secs(),
             root: opts.root,
             cache_dir: opts.cache_dir,
+            pulls: Mutex::new(HashMap::new()),
+            ns: tokio::sync::Mutex::new(()),
             fs,
         };
         Ok(Self {
@@ -126,7 +167,7 @@ impl ZapFs {
                 tokio::select! {
                     _ = signal.notified() => break,
                     _ = tokio::time::sleep(FLUSH_INTERVAL) => {
-                        let items = me.inner.writeback.due(Instant::now());
+                        let items = me.take_due().await;
                         me.push_items(items).await;
                     }
                 }
@@ -137,7 +178,7 @@ impl ZapFs {
 
     pub async fn flush_all(&self) -> Vec<String> {
         loop {
-            let failed = self.push_items(self.inner.writeback.all_idle()).await;
+            let failed = self.push_items(self.take_idle().await).await;
             if !failed.is_empty() {
                 return failed;
             }
@@ -146,6 +187,16 @@ impl ZapFs {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    async fn take_due(&self) -> Vec<DueItem> {
+        let _ns = self.inner.ns.lock().await;
+        self.inner.writeback.due(Instant::now())
+    }
+
+    async fn take_idle(&self) -> Vec<DueItem> {
+        let _ns = self.inner.ns.lock().await;
+        self.inner.writeback.all_idle()
     }
 
     async fn push_items(&self, items: Vec<DueItem>) -> Vec<String> {
@@ -172,7 +223,11 @@ impl ZapFs {
     }
 
     fn child_path(&self, dirid: fileid3, name: &filename3) -> Result<String, nfsstat3> {
-        Ok(join(&self.path_of(dirid)?, &name_of(name)?))
+        let name = name_of(name)?;
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            return Err(nfsstat3::NFS3ERR_INVAL);
+        }
+        Ok(join(&self.path_of(dirid)?, &name))
     }
 
     fn junk(&self, path: &str) -> bool {
@@ -187,6 +242,7 @@ impl ZapFs {
         if !fresh && let Some(hit) = self.inner.cache.get(dir) {
             return Ok(hit);
         }
+        let started = self.inner.cache.begin();
         let listed = self.inner.fs.list(dir).await.map_err(to_nfs)?;
         let visible = listed
             .into_iter()
@@ -194,7 +250,7 @@ impl ZapFs {
                 matches!(e.kind, EntryKind::File | EntryKind::Dir) && !is_junk_name(&e.name)
             })
             .collect();
-        Ok(self.inner.cache.put(dir, visible))
+        Ok(self.inner.cache.put_if(dir, started, visible))
     }
 
     async fn on_device(&self, path: &str) -> Result<bool, nfsstat3> {
@@ -209,7 +265,7 @@ impl ZapFs {
     async fn resolve(&self, path: &str) -> Result<Entry, nfsstat3> {
         let i = &self.inner;
         if path == i.root {
-            return Ok(Entry::dir("", 0));
+            return Ok(Entry::dir("", i.root_mtime));
         }
         if self.junk(path) {
             return i.overlay.entry(path).ok_or(nfsstat3::NFS3ERR_NOENT);
@@ -226,28 +282,109 @@ impl ZapFs {
             .ok_or(nfsstat3::NFS3ERR_NOENT)
     }
 
-    async fn adopt_existing(&self, path: &str) -> Result<(), nfsstat3> {
+    async fn resolve_dir(&self, path: &str) -> Result<(), nfsstat3> {
+        match self.resolve(path).await?.kind {
+            EntryKind::Dir => Ok(()),
+            _ => Err(nfsstat3::NFS3ERR_NOTDIR),
+        }
+    }
+
+    fn spawn_pull(&self, path: &str) -> Arc<PullJob> {
+        let (tx, rx) = watch::channel(None);
+        let job = Arc::new(PullJob {
+            result: rx,
+            cancelled: AtomicBool::new(false),
+        });
+        let inner = self.inner.clone();
+        let task_job = job.clone();
+        let path = path.to_string();
+        tokio::spawn(async move {
+            let temp = inner.writeback.new_temp_path();
+            let pulled = inner
+                .fs
+                .pull_to(&path, &temp, Arc::new(Transfer::default()))
+                .await;
+            let result = match pulled {
+                Ok(()) => inner.adopt_pulled(&task_job, &path, temp),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp);
+                    Err(to_nfs(e))
+                }
+            };
+            tx.send_replace(Some(result));
+        });
+        job
+    }
+
+    async fn ensure_pending(&self, path: &str) -> Result<(), nfsstat3> {
         let i = &self.inner;
-        let temp = i.writeback.new_temp_path();
-        i.fs.pull_to(path, &temp, Arc::new(Transfer::default()))
-            .await
-            .map_err(to_nfs)?;
-        i.writeback.adopt(path, temp).map_err(io_err)
+        if i.writeback.is_pending(path) {
+            return Ok(());
+        }
+        let job = {
+            let mut pulls = i.pulls.lock().unwrap();
+            pulls
+                .entry(path.to_string())
+                .or_insert_with(|| self.spawn_pull(path))
+                .clone()
+        };
+        let mut result = job.result.clone();
+        let outcome = match tokio::time::timeout(PULL_WAIT, result.wait_for(Option::is_some)).await
+        {
+            Err(_) => return Err(nfsstat3::NFS3ERR_JUKEBOX),
+            Ok(Ok(done)) => (*done).unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
+            Ok(Err(_)) => Err(nfsstat3::NFS3ERR_IO),
+        };
+        let mut pulls = i.pulls.lock().unwrap();
+        if pulls.get(path).is_some_and(|j| Arc::ptr_eq(j, &job)) {
+            pulls.remove(path);
+        }
+        outcome
+    }
+
+    async fn with_pending<T>(
+        &self,
+        path: &str,
+        op: impl Fn() -> std::io::Result<T>,
+    ) -> Result<T, nfsstat3> {
+        self.ensure_pending(path).await?;
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.ensure_pending(path).await?;
+                op().map_err(io_err)
+            }
+            other => other.map_err(io_err),
+        }
+    }
+
+    fn cancel_pulls(&self, path: &str) {
+        self.inner.pulls.lock().unwrap().retain(|key, job| {
+            let doomed = under(key, path);
+            if doomed {
+                job.cancelled.store(true, Ordering::SeqCst);
+            }
+            !doomed
+        });
     }
 
     async fn truncate(&self, path: &str, size: u64) -> Result<(), nfsstat3> {
         let i = &self.inner;
+        let entry = self.resolve(path).await?;
+        if entry.kind == EntryKind::Dir {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+        if entry.size == size {
+            return Ok(());
+        }
         if self.junk(path) {
             return i.overlay.truncate(path, size).map_err(overlay_err);
         }
-        if !i.writeback.is_pending(path) {
-            if size == 0 {
-                i.writeback.create_empty(path).map_err(io_err)?;
-            } else {
-                self.adopt_existing(path).await?;
-            }
+        if size == 0 && !i.writeback.is_pending(path) {
+            i.writeback.create_empty(path).map_err(io_err)?;
+        } else {
+            self.with_pending(path, || i.writeback.truncate(path, size))
+                .await?;
         }
-        i.writeback.truncate(path, size).map_err(io_err)?;
         i.downloads.invalidate(path);
         Ok(())
     }
@@ -263,11 +400,14 @@ impl ZapFs {
         Ok(i.ids.id_for(path))
     }
 
-    fn materialize_junk(&self, from: &str, to: &str) -> Result<(), nfsstat3> {
+    async fn materialize_junk(&self, from: &str, to: &str) -> Result<(), nfsstat3> {
         let i = &self.inner;
         let entry = i.overlay.entry(from).ok_or(nfsstat3::NFS3ERR_NOENT)?;
         if entry.kind == EntryKind::Dir {
             return Err(nfsstat3::NFS3ERR_NOTSUPP);
+        }
+        if is_dir(&self.resolve(to).await) {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
         }
         let (data, _) = i
             .overlay
@@ -275,6 +415,7 @@ impl ZapFs {
             .ok_or(nfsstat3::NFS3ERR_NOENT)?;
         let temp = i.writeback.new_temp_path();
         std::fs::write(&temp, data).map_err(io_err)?;
+        self.cancel_pulls(to);
         i.writeback.adopt(to, temp).map_err(io_err)?;
         i.overlay.remove(from);
         i.ids.rename(from, to);
@@ -310,6 +451,7 @@ impl ZapFs {
             i.fs.read_range(path, offset, (end - offset) as u32)
                 .await
                 .map_err(to_nfs)?;
+        let eof = eof || (data.len() as u64) < end - offset;
         Ok((data, eof))
     }
 }
@@ -327,6 +469,7 @@ impl NFSFileSystem for ZapFs {
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
         let dir = self.path_of(dirid)?;
         let name = name_of(filename)?;
+        self.resolve_dir(&dir).await?;
         if name == "." {
             return Ok(dirid);
         }
@@ -382,14 +525,15 @@ impl NFSFileSystem for ZapFs {
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         let path = self.path_of(id)?;
         let i = &self.inner;
+        if self.resolve(&path).await?.kind == EntryKind::Dir {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
         if self.junk(&path) {
             i.overlay.write(&path, offset, data).map_err(overlay_err)?;
             return self.getattr(id).await;
         }
-        if !i.writeback.is_pending(&path) {
-            self.adopt_existing(&path).await?;
-        }
-        i.writeback.write(&path, offset, data).map_err(io_err)?;
+        self.with_pending(&path, || i.writeback.write(&path, offset, data))
+            .await?;
         i.downloads.invalidate(&path);
         self.getattr(id).await
     }
@@ -400,7 +544,11 @@ impl NFSFileSystem for ZapFs {
         filename: &filename3,
         _attr: sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
-        let id = self.create_file(&self.child_path(dirid, filename)?)?;
+        let path = self.child_path(dirid, filename)?;
+        if is_dir(&self.resolve(&path).await) {
+            return Err(nfsstat3::NFS3ERR_EXIST);
+        }
+        let id = self.create_file(&path)?;
         Ok((id, self.getattr(id).await?))
     }
 
@@ -410,7 +558,13 @@ impl NFSFileSystem for ZapFs {
         filename: &filename3,
     ) -> Result<fileid3, nfsstat3> {
         let path = self.child_path(dirid, filename)?;
-        if self.resolve(&path).await.is_ok() {
+        let i = &self.inner;
+        let exists = if self.junk(&path) {
+            i.overlay.entry(&path).is_some()
+        } else {
+            i.writeback.is_pending(&path) || self.on_device(&path).await?
+        };
+        if exists {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
         self.create_file(&path)
@@ -430,17 +584,20 @@ impl NFSFileSystem for ZapFs {
             i.cache.invalidate(&parent_and_name(&path).0);
         }
         let id = i.ids.id_for(&path);
-        Ok((id, self.getattr(id).await?))
+        let entry = Entry::dir(&parent_and_name(&path).1, now_secs());
+        Ok((id, self.attr_for(id, &entry)))
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
         let path = self.child_path(dirid, filename)?;
         let i = &self.inner;
+        let _ns = i.ns.lock().await;
         if self.junk(&path) {
             if !i.overlay.remove(&path) {
                 return Err(nfsstat3::NFS3ERR_NOENT);
             }
         } else if i.writeback.is_pending(&path) {
+            self.cancel_pulls(&path);
             i.writeback.discard(&path);
             if self.on_device(&path).await? {
                 i.fs.remove_file(&path).await.map_err(to_nfs)?;
@@ -450,6 +607,7 @@ impl NFSFileSystem for ZapFs {
             if entry.kind == EntryKind::Dir && i.writeback.pending_under(&path) {
                 return Err(nfsstat3::NFS3ERR_NOTEMPTY);
             }
+            self.cancel_pulls(&path);
             let result = match entry.kind {
                 EntryKind::Dir => i.fs.remove_dir(&path).await,
                 _ => i.fs.remove_file(&path).await,
@@ -475,6 +633,7 @@ impl NFSFileSystem for ZapFs {
         let from = self.child_path(from_dirid, from_filename)?;
         let to = self.child_path(to_dirid, to_filename)?;
         let i = &self.inner;
+        let _ns = i.ns.lock().await;
         match (self.junk(&from), self.junk(&to)) {
             (true, true) => {
                 if !i.overlay.rename(&from, &to) {
@@ -483,7 +642,7 @@ impl NFSFileSystem for ZapFs {
                 i.ids.rename(&from, &to);
                 return Ok(());
             }
-            (true, false) => return self.materialize_junk(&from, &to),
+            (true, false) => return self.materialize_junk(&from, &to).await,
             (false, true) => return Err(nfsstat3::NFS3ERR_NOTSUPP),
             (false, false) => {}
         }
@@ -491,10 +650,17 @@ impl NFSFileSystem for ZapFs {
             return Err(nfsstat3::NFS3ERR_JUKEBOX);
         }
         if i.writeback.is_pending(&from) {
+            if is_dir(&self.resolve(&to).await) {
+                return Err(nfsstat3::NFS3ERR_ISDIR);
+            }
+            self.cancel_pulls(&from);
+            self.cancel_pulls(&to);
             if self.on_device(&from).await? {
                 i.fs.rename(&from, &to).await.map_err(to_nfs)?;
             }
         } else {
+            self.cancel_pulls(&from);
+            self.cancel_pulls(&to);
             i.fs.rename(&from, &to).await.map_err(to_nfs)?;
             i.writeback.discard(&to);
         }
@@ -504,6 +670,7 @@ impl NFSFileSystem for ZapFs {
         i.downloads.invalidate(&from);
         i.downloads.invalidate(&to);
         i.cache.invalidate_tree(&from);
+        i.cache.invalidate_tree(&to);
         i.cache.invalidate(&parent_and_name(&from).0);
         i.cache.invalidate(&parent_and_name(&to).0);
         Ok(())
@@ -517,6 +684,7 @@ impl NFSFileSystem for ZapFs {
     ) -> Result<ReadDirResult, nfsstat3> {
         let dir = self.path_of(dirid)?;
         let i = &self.inner;
+        self.resolve_dir(&dir).await?;
         let mut items: Vec<Entry> = if self.junk(&dir) {
             Vec::new()
         } else {
