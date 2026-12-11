@@ -14,7 +14,7 @@ fn list_command_follows_root_symlink_and_stats_children() {
 fn dd_command_uses_byte_offsets_and_status() {
     assert_eq!(
         dd_range_command("/sdcard/a.jpg", 4096, 512),
-        "dd if='/sdcard/a.jpg' bs=65536 iflag=skip_bytes,count_bytes skip=4096 count=512 status=none 2>/dev/null; printf '%03d' $?"
+        "dd if='/sdcard/a.jpg' bs=65536 iflag=skip_bytes,count_bytes skip=4096 count=512 status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?"
     );
 }
 
@@ -22,20 +22,67 @@ fn dd_command_uses_byte_offsets_and_status() {
 fn tail_command_is_one_based() {
     assert_eq!(
         tail_range_command("/sdcard/a.jpg", 4096, 512),
-        "tail -c +4097 '/sdcard/a.jpg' 2>/dev/null | head -c 512; printf '%03d' $?"
+        "set -o pipefail; tail -c +4097 '/sdcard/a.jpg' 2>/dev/null | head -c 512; printf '__ZAP_RC=%03d' $?"
     );
 }
 
 #[test]
-fn split_range_status_reads_last_three_bytes() {
-    assert_eq!(split_range_status(b"abc000"), Some((b"abc".to_vec(), 0)));
-    assert_eq!(split_range_status(b"001"), Some((Vec::new(), 1)));
+fn split_range_status_requires_exact_suffix() {
     assert_eq!(
-        split_range_status(&[0, 255, b'0', b'0', b'0']),
+        split_range_status(b"abc__ZAP_RC=000"),
+        Some((b"abc".to_vec(), 0))
+    );
+    assert_eq!(split_range_status(b"__ZAP_RC=001"), Some((Vec::new(), 1)));
+    assert_eq!(
+        split_range_status(&[
+            0, 255, b'_', b'_', b'Z', b'A', b'P', b'_', b'R', b'C', b'=', b'0', b'0', b'0'
+        ]),
         Some((vec![0, 255], 0))
     );
-    assert_eq!(split_range_status(b"12"), None);
-    assert_eq!(split_range_status(b"abcxyz"), None);
+    assert_eq!(split_range_status(b"abc000"), None);
+    assert_eq!(split_range_status(b"__ZAP_RC=12"), None);
+    assert_eq!(split_range_status(b"__ZAP_RC=abc"), None);
+    assert_eq!(split_range_status(b"x__ZAP_RC=0001"), None);
+}
+
+#[test]
+fn block_command_uses_block_units() {
+    assert_eq!(
+        block_range_command("/sdcard/a.bin", 131072, 65536),
+        "dd if='/sdcard/a.bin' bs=65536 skip=2 count=1 status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?"
+    );
+}
+
+#[test]
+fn picks_range_mode() {
+    assert_eq!(pick_range_mode(true, 1, 2), RangeMode::Iflag);
+    assert_eq!(pick_range_mode(false, 65536, 131072), RangeMode::Blocks);
+    assert_eq!(pick_range_mode(false, 100, 65536), RangeMode::Tail);
+    assert_eq!(pick_range_mode(false, 65536, 100), RangeMode::Tail);
+}
+
+#[test]
+fn probe_reads_iflag_support() {
+    assert!(iflag_supported(b"1\n", 0));
+    assert!(iflag_supported(b"       1", 0));
+    assert!(!iflag_supported(b"0\n", 0));
+    assert!(!iflag_supported(b"dd: Unknown argument iflag", 1));
+    assert!(!iflag_supported(b"1", 1));
+}
+
+#[test]
+fn split_status_accepts_real_pixel_output() {
+    assert_eq!(
+        split_status(b"Pixel 8\n\n__ZAP_RC=0\n"),
+        (b"Pixel 8\n".to_vec(), Some(0))
+    );
+}
+
+#[test]
+fn split_status_rejects_junk_after_number() {
+    assert_eq!(split_status(b"a\n__ZAP_RC=0x").1, None);
+    assert_eq!(split_status(b"a\n__ZAP_RC=0\nmore").1, None);
+    assert_eq!(split_status(b"a\n__ZAP_RC=0").1, Some(0));
 }
 
 #[test]
@@ -81,7 +128,7 @@ fn rename_script_quotes_paths() {
     let script = rename_script("/sdcard/it's", "/sdcard/b");
     assert_eq!(
         script,
-        "if [ -d '/sdcard/b' ]; then if [ -d '/sdcard/it'\\''s' ]; then rmdir '/sdcard/b' 2>/dev/null || exit 22; else exit 21; fi; elif [ -e '/sdcard/b' ] && [ -d '/sdcard/it'\\''s' ]; then exit 23; fi; mv -f '/sdcard/it'\\''s' '/sdcard/b'"
+        "[ -e '/sdcard/it'\\''s' ] || [ -L '/sdcard/it'\\''s' ] || exit 24; if [ -d '/sdcard/b' ]; then if [ -d '/sdcard/it'\\''s' ]; then rmdir '/sdcard/b' 2>/dev/null || exit 22; else exit 21; fi; elif [ -e '/sdcard/b' ] && [ -d '/sdcard/it'\\''s' ]; then exit 23; fi; mv -f '/sdcard/it'\\''s' '/sdcard/b'"
     );
 }
 
@@ -92,6 +139,7 @@ fn maps_rename_status() {
         FsError::Other("is a directory".into())
     );
     assert_eq!(rename_error(22, ""), FsError::NotEmpty);
+    assert_eq!(rename_error(24, ""), FsError::NotFound);
     assert_eq!(
         rename_error(23, ""),
         FsError::Other("not a directory".into())
@@ -180,4 +228,12 @@ fn maps_missing_remote_file() {
         )),
         FsError::NotFound
     );
+}
+
+#[test]
+fn flags_unexpected_empty_reads() {
+    assert!(is_unexpected_empty(0, 10, 0, 100));
+    assert!(!is_unexpected_empty(0, 10, 100, 100));
+    assert!(!is_unexpected_empty(5, 10, 0, 100));
+    assert!(!is_unexpected_empty(0, 0, 0, 100));
 }

@@ -7,9 +7,12 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 const STATUS_MARKER: &[u8] = b"\n__ZAP_RC=";
+const RANGE_MARKER: &[u8] = b"__ZAP_RC=";
+const RANGE_TRAILER_LEN: usize = 12;
+const BLOCK: u64 = 65536;
 const TEMP_SUFFIX: &str = ".zap-part";
 
 pub(crate) fn with_status(command: &str) -> String {
@@ -25,7 +28,7 @@ pub(crate) fn split_status(out: &[u8]) -> (Vec<u8>, Option<i32>) {
     };
     let code = std::str::from_utf8(&out[pos + STATUS_MARKER.len()..])
         .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok());
+        .and_then(|s| s.trim_end().parse::<i32>().ok());
     match code {
         Some(code) => (out[..pos].to_vec(), Some(code)),
         None => (out.to_vec(), None),
@@ -33,33 +36,81 @@ pub(crate) fn split_status(out: &[u8]) -> (Vec<u8>, Option<i32>) {
 }
 
 pub(crate) fn split_range_status(out: &[u8]) -> Option<(Vec<u8>, i32)> {
-    let split = out.len().checked_sub(3)?;
-    let code = std::str::from_utf8(&out[split..]).ok()?;
-    if !code.bytes().all(|b| b.is_ascii_digit()) {
+    let split = out.len().checked_sub(RANGE_TRAILER_LEN)?;
+    let trailer = &out[split..];
+    let digits = trailer.strip_prefix(RANGE_MARKER)?;
+    if digits.len() != 3 || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some((out[..split].to_vec(), code.parse().ok()?))
+    let code = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    Some((out[..split].to_vec(), code))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeMode {
+    Iflag,
+    Blocks,
+    Tail,
+}
+
+pub(crate) fn pick_range_mode(iflag: bool, offset: u64, len: u32) -> RangeMode {
+    if iflag {
+        RangeMode::Iflag
+    } else if offset % BLOCK == 0 && u64::from(len) % BLOCK == 0 {
+        RangeMode::Blocks
+    } else {
+        RangeMode::Tail
+    }
+}
+
+pub(crate) fn iflag_probe_command() -> &'static str {
+    "dd if=/dev/zero bs=4 iflag=count_bytes count=1 status=none 2>/dev/null | wc -c"
+}
+
+pub(crate) fn iflag_supported(body: &[u8], code: i32) -> bool {
+    code == 0 && String::from_utf8_lossy(body).trim() == "1"
 }
 
 pub(crate) fn dd_range_command(path: &str, offset: u64, len: u32) -> String {
     format!(
-        "dd if={} bs=65536 iflag=skip_bytes,count_bytes skip={offset} count={len} status=none 2>/dev/null; printf '%03d' $?",
+        "dd if={} bs=65536 iflag=skip_bytes,count_bytes skip={offset} count={len} status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?",
         shell_quote(path)
+    )
+}
+
+pub(crate) fn block_range_command(path: &str, offset: u64, len: u32) -> String {
+    format!(
+        "dd if={} bs=65536 skip={} count={} status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?",
+        shell_quote(path),
+        offset / BLOCK,
+        u64::from(len) / BLOCK
     )
 }
 
 pub(crate) fn tail_range_command(path: &str, offset: u64, len: u32) -> String {
     format!(
-        "tail -c +{} {} 2>/dev/null | head -c {len}; printf '%03d' $?",
+        "set -o pipefail; tail -c +{} {} 2>/dev/null | head -c {len}; printf '__ZAP_RC=%03d' $?",
         offset + 1,
         shell_quote(path)
     )
 }
 
+pub(crate) fn range_command(mode: RangeMode, path: &str, offset: u64, len: u32) -> String {
+    match mode {
+        RangeMode::Iflag => dd_range_command(path, offset, len),
+        RangeMode::Blocks => block_range_command(path, offset, len),
+        RangeMode::Tail => tail_range_command(path, offset, len),
+    }
+}
+
+pub(crate) fn is_unexpected_empty(body_len: usize, len: u32, offset: u64, size: u64) -> bool {
+    body_len == 0 && len > 0 && offset < size
+}
+
 pub(crate) fn rename_script(from: &str, to: &str) -> String {
     let (f, t) = (shell_quote(from), shell_quote(to));
     format!(
-        "if [ -d {t} ]; then if [ -d {f} ]; then rmdir {t} 2>/dev/null || exit 22; else exit 21; fi; elif [ -e {t} ] && [ -d {f} ]; then exit 23; fi; mv -f {f} {t}"
+        "[ -e {f} ] || [ -L {f} ] || exit 24; if [ -d {t} ]; then if [ -d {f} ]; then rmdir {t} 2>/dev/null || exit 22; else exit 21; fi; elif [ -e {t} ] && [ -d {f} ]; then exit 23; fi; mv -f {f} {t}"
     )
 }
 
@@ -68,6 +119,7 @@ pub(crate) fn rename_error(code: i32, body: &str) -> FsError {
         21 => FsError::Other("is a directory".into()),
         22 => FsError::NotEmpty,
         23 => FsError::Other("not a directory".into()),
+        24 => FsError::NotFound,
         _ => classify_stderr(body),
     }
 }
@@ -122,14 +174,14 @@ pub(crate) fn map_adb(e: RustADBError) -> FsError {
 
 pub struct AdbFs {
     device: Arc<ADBUSBDevice>,
-    tail_fallback: AtomicBool,
+    iflag: OnceLock<bool>,
 }
 
 impl AdbFs {
     pub fn new(device: ADBUSBDevice) -> Self {
         Self {
             device: Arc::new(device),
-            tail_fallback: AtomicBool::new(false),
+            iflag: OnceLock::new(),
         }
     }
 
@@ -176,6 +228,16 @@ impl AdbFs {
         split_range_status(&out).ok_or(FsError::Disconnected)
     }
 
+    async fn iflag_supported(&self) -> FsResult<bool> {
+        if let Some(supported) = self.iflag.get() {
+            return Ok(*supported);
+        }
+        let (body, code) = self.run_raw(iflag_probe_command()).await?;
+        let supported = iflag_supported(&body, code);
+        let _ = self.iflag.set(supported);
+        Ok(supported)
+    }
+
     pub async fn model(&self) -> FsResult<String> {
         let out = self.run("getprop ro.product.model").await?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
@@ -215,31 +277,24 @@ impl DeviceFs for AdbFs {
     }
 
     async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
-        let mut dd_failed = false;
-        if !self.tail_fallback.load(Ordering::Relaxed) {
-            let (body, code) = self.range_raw(dd_range_command(path, offset, len)).await?;
-            if code == 0 {
-                return Ok(body);
-            }
-            dd_failed = true;
+        if len == 0 {
+            return Ok(Vec::new());
         }
+        let mode = pick_range_mode(self.iflag_supported().await?, offset, len);
         let (body, code) = self
-            .range_raw(tail_range_command(path, offset, len))
+            .range_raw(range_command(mode, path, offset, len))
             .await?;
-        if code == 0 && (len == 0 || !body.is_empty()) {
-            if dd_failed {
-                self.tail_fallback.store(true, Ordering::Relaxed);
-            }
-            return Ok(body);
+        if code != 0 {
+            self.stat(path).await?;
+            return Err(FsError::Other(format!("read failed with status {code}")));
         }
-        self.stat(path).await?;
-        if code == 0 {
-            if dd_failed {
-                self.tail_fallback.store(true, Ordering::Relaxed);
+        if body.is_empty() {
+            let size = self.stat(path).await?.size;
+            if is_unexpected_empty(body.len(), len, offset, size) {
+                return Err(FsError::PermissionDenied);
             }
-            return Ok(body);
         }
-        Err(FsError::Other(format!("read failed with status {code}")))
+        Ok(body)
     }
 
     async fn pull_to(&self, path: &str, dest: &Path, transfer: Arc<Transfer>) -> FsResult<()> {
