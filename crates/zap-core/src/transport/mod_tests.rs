@@ -21,10 +21,21 @@ fn parent_and_name_splits_last_component() {
 
 #[test]
 fn progress_writer_counts_bytes() {
-    let progress = Arc::new(AtomicU64::new(0));
-    let mut writer = ProgressWriter::new(Vec::new(), progress.clone());
+    let transfer = Arc::new(Transfer::default());
+    let mut writer = ProgressWriter::new(Vec::new(), transfer.clone());
     writer.write_all(b"hello").unwrap();
-    assert_eq!(progress.load(Ordering::SeqCst), 5);
+    assert_eq!(transfer.progress(), 5);
+}
+
+#[test]
+fn progress_writer_stops_after_cancel() {
+    let transfer = Arc::new(Transfer::default());
+    let mut writer = ProgressWriter::new(Vec::new(), transfer.clone());
+    writer.write_all(b"hello").unwrap();
+    transfer.cancel();
+    let err = writer.write(b"more").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert_eq!(transfer.progress(), 5);
 }
 
 #[test]

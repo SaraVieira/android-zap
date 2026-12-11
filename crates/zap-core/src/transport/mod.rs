@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -79,7 +79,7 @@ pub trait DeviceFs: Send + Sync + 'static {
     async fn list(&self, path: &str) -> FsResult<Vec<Entry>>;
     async fn stat(&self, path: &str) -> FsResult<Entry>;
     async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>>;
-    async fn pull_to(&self, path: &str, dest: &Path, progress: Arc<AtomicU64>) -> FsResult<()>;
+    async fn pull_to(&self, path: &str, dest: &Path, transfer: Arc<Transfer>) -> FsResult<()>;
     async fn push_from(&self, src: &Path, path: &str) -> FsResult<()>;
     async fn mkdir(&self, path: &str) -> FsResult<()>;
     async fn remove_file(&self, path: &str) -> FsResult<()>;
@@ -103,21 +103,44 @@ pub fn parent_and_name(path: &str) -> (String, String) {
     }
 }
 
+#[derive(Default, Debug)]
+pub struct Transfer {
+    pub progress: AtomicU64,
+    pub cancelled: AtomicBool,
+}
+
+impl Transfer {
+    pub fn progress(&self) -> u64 {
+        self.progress.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 pub struct ProgressWriter<W> {
     inner: W,
-    progress: Arc<AtomicU64>,
+    transfer: Arc<Transfer>,
 }
 
 impl<W> ProgressWriter<W> {
-    pub fn new(inner: W, progress: Arc<AtomicU64>) -> Self {
-        Self { inner, progress }
+    pub fn new(inner: W, transfer: Arc<Transfer>) -> Self {
+        Self { inner, transfer }
     }
 }
 
 impl<W: Write> Write for ProgressWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.transfer.is_cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
         let n = self.inner.write(buf)?;
-        self.progress.fetch_add(n as u64, Ordering::SeqCst);
+        self.transfer.progress.fetch_add(n as u64, Ordering::SeqCst);
         Ok(n)
     }
 

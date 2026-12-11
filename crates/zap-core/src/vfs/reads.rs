@@ -1,7 +1,8 @@
-use crate::transport::{DeviceFs, Entry};
+use crate::transport::{DeviceFs, Entry, Transfer};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,11 +12,16 @@ const RUNNING: u8 = 0;
 const DONE: u8 = 1;
 const FAILED: u8 = 2;
 
+const MAX_ACTIVE: usize = 2;
+const MAX_ENTRIES: usize = 4;
+
 pub struct Download {
     temp: PathBuf,
+    file: File,
     size: u64,
     mtime: u32,
-    progress: Arc<AtomicU64>,
+    seq: u64,
+    transfer: Arc<Transfer>,
     state: AtomicU8,
 }
 
@@ -25,17 +31,17 @@ impl Download {
     }
 
     pub fn progress(&self) -> u64 {
-        self.progress.load(Ordering::SeqCst)
+        self.transfer.progress()
     }
 
-    fn failed(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == FAILED
+    fn state(&self) -> u8 {
+        self.state.load(Ordering::SeqCst)
     }
 
     pub async fn wait_for(&self, end: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.state.load(Ordering::SeqCst) {
+            match self.state() {
                 FAILED => return false,
                 DONE => return self.progress() >= end,
                 _ => {}
@@ -51,11 +57,15 @@ impl Download {
     }
 
     pub fn read(&self, offset: u64, end: u64) -> io::Result<Vec<u8>> {
-        let mut file = File::open(&self.temp)?;
-        file.seek(SeekFrom::Start(offset))?;
+        debug_assert!(end >= offset);
         let mut buf = vec![0u8; (end - offset) as usize];
-        file.read_exact(&mut buf)?;
+        self.file.read_exact_at(&mut buf, offset)?;
         Ok(buf)
+    }
+
+    fn discard(&self) {
+        self.transfer.cancel();
+        let _ = std::fs::remove_file(&self.temp);
     }
 }
 
@@ -79,38 +89,76 @@ impl Downloads {
         self.items.lock().unwrap().contains_key(path)
     }
 
-    pub fn start(&self, fs: Arc<dyn DeviceFs>, path: &str, entry: &Entry) -> Arc<Download> {
+    pub fn start(&self, fs: Arc<dyn DeviceFs>, path: &str, entry: &Entry) -> Option<Arc<Download>> {
+        let mut dropped = Vec::new();
+        let result = self.start_locked(fs, path, entry, &mut dropped);
+        for download in dropped {
+            download.discard();
+        }
+        result
+    }
+
+    fn start_locked(
+        &self,
+        fs: Arc<dyn DeviceFs>,
+        path: &str,
+        entry: &Entry,
+        dropped: &mut Vec<Arc<Download>>,
+    ) -> Option<Arc<Download>> {
         let mut items = self.items.lock().unwrap();
         if let Some(existing) = items.get(path) {
-            if existing.size == entry.size && existing.mtime == entry.mtime && !existing.failed() {
-                return existing.clone();
+            if existing.size == entry.size && existing.mtime == entry.mtime {
+                return (existing.state() != FAILED).then(|| existing.clone());
             }
-            let _ = std::fs::remove_file(&existing.temp);
+            dropped.extend(items.remove(path));
         }
+        let running = items.values().filter(|d| d.state() == RUNNING).count();
+        if running >= MAX_ACTIVE {
+            return None;
+        }
+        while items.len() >= MAX_ENTRIES {
+            let oldest = items
+                .iter()
+                .filter(|(_, d)| d.state() != RUNNING)
+                .min_by_key(|(_, d)| d.seq)
+                .map(|(key, _)| key.clone())?;
+            dropped.extend(items.remove(&oldest));
+        }
+        let seq = self.counter.fetch_add(1, Ordering::SeqCst);
+        let temp = self.dir.join(format!("{seq}.dl"));
+        let created = File::create(&temp).and_then(|_| File::open(&temp));
+        let Ok(file) = created else {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        };
         let download = Arc::new(Download {
-            temp: self.dir.join(format!(
-                "{}.dl",
-                self.counter.fetch_add(1, Ordering::SeqCst)
-            )),
+            temp,
+            file,
             size: entry.size,
             mtime: entry.mtime,
-            progress: Arc::new(AtomicU64::new(0)),
+            seq,
+            transfer: Arc::new(Transfer::default()),
             state: AtomicU8::new(RUNNING),
         });
         items.insert(path.to_string(), download.clone());
         let task = download.clone();
         let path = path.to_string();
         tokio::spawn(async move {
-            let result = fs.pull_to(&path, &task.temp, task.progress.clone()).await;
-            task.state
-                .store(if result.is_ok() { DONE } else { FAILED }, Ordering::SeqCst);
+            let result = fs.pull_to(&path, &task.temp, task.transfer.clone()).await;
+            if result.is_ok() {
+                task.state.store(DONE, Ordering::SeqCst);
+            } else {
+                task.state.store(FAILED, Ordering::SeqCst);
+                let _ = std::fs::remove_file(&task.temp);
+            }
         });
-        download
+        Some(download)
     }
 
     pub fn invalidate(&self, path: &str) {
-        if let Some(download) = self.items.lock().unwrap().remove(path) {
-            let _ = std::fs::remove_file(&download.temp);
+        let removed = self.items.lock().unwrap().remove(path);
+        if let Some(download) = removed {
+            download.discard();
         }
     }
 }

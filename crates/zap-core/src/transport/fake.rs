@@ -1,10 +1,13 @@
-use super::{DeviceFs, Entry, EntryKind, FsError, FsResult, ProgressWriter, parent_and_name};
+use super::{
+    DeviceFs, Entry, EntryKind, FsError, FsResult, ProgressWriter, Transfer, parent_and_name,
+};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const FAKE_MTIME: u32 = 1_700_000_000;
 
@@ -18,6 +21,7 @@ struct Node {
 pub struct FakeDeviceFs {
     nodes: Mutex<BTreeMap<String, Node>>,
     denied: Mutex<HashSet<String>>,
+    pull_delay: Mutex<Option<Duration>>,
     pub list_calls: AtomicUsize,
     pub push_calls: AtomicUsize,
 }
@@ -43,6 +47,10 @@ impl FakeDeviceFs {
             data: data.to_vec(),
         };
         self.nodes.lock().unwrap().insert(path.to_string(), node);
+    }
+
+    pub fn set_pull_delay(&self, delay: Option<Duration>) {
+        *self.pull_delay.lock().unwrap() = delay;
     }
 
     pub fn deny(&self, path: &str) {
@@ -129,12 +137,16 @@ impl DeviceFs for FakeDeviceFs {
         Ok(data[start..end].to_vec())
     }
 
-    async fn pull_to(&self, path: &str, dest: &Path, progress: Arc<AtomicU64>) -> FsResult<()> {
+    async fn pull_to(&self, path: &str, dest: &Path, transfer: Arc<Transfer>) -> FsResult<()> {
         self.check(path)?;
         let data = self.file_data(path)?;
-        let mut out = ProgressWriter::new(std::fs::File::create(dest)?, progress);
+        let mut out = ProgressWriter::new(std::fs::File::create(dest)?, transfer);
+        let delay = *self.pull_delay.lock().unwrap();
         for chunk in data.chunks(64 * 1024) {
             out.write_all(chunk)?;
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
         }
         Ok(())
     }

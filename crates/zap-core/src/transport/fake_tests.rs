@@ -1,7 +1,6 @@
 use super::*;
-use crate::transport::{DeviceFs, EntryKind, FsError};
+use crate::transport::{DeviceFs, EntryKind, FsError, Transfer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn fake() -> FakeDeviceFs {
     let f = FakeDeviceFs::new("/sdcard");
@@ -43,11 +42,11 @@ async fn pull_and_push_roundtrip() {
     let f = fake();
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("x");
-    let progress = Arc::new(AtomicU64::new(0));
-    f.pull_to("/sdcard/DCIM/a.jpg", &local, progress.clone())
+    let transfer = Arc::new(Transfer::default());
+    f.pull_to("/sdcard/DCIM/a.jpg", &local, transfer.clone())
         .await
         .unwrap();
-    assert_eq!(progress.load(Ordering::SeqCst), 8);
+    assert_eq!(transfer.progress(), 8);
     f.push_from(&local, "/sdcard/b.jpg").await.unwrap();
     assert_eq!(f.file("/sdcard/b.jpg").unwrap(), b"jpegdata");
 }
@@ -198,7 +197,7 @@ async fn read_and_pull_on_dir_fail() {
         .pull_to(
             "/sdcard/DCIM",
             &dir.path().join("x"),
-            Arc::new(AtomicU64::new(0)),
+            Arc::new(Transfer::default()),
         )
         .await;
     assert_eq!(pulled, err.map(|_: Vec<u8>| ()));
