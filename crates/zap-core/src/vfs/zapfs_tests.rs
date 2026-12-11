@@ -727,7 +727,7 @@ async fn stopping_the_flusher_runs_the_last_scan_and_closes_the_queue() {
         },
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
-    let flusher = fs.spawn_flusher();
+    let mut flusher = fs.spawn_flusher();
     fs.remove(ROOT_ID, &name("a.jpg")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(fake.scanned_paths().is_empty());

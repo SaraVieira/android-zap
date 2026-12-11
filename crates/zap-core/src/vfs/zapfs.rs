@@ -55,13 +55,13 @@ pub struct Flusher {
 }
 
 impl Flusher {
-    pub async fn stop(self) {
+    pub async fn stop(&mut self) {
         self.stop.notify_one();
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
         self.scanner.finish().await;
     }
 
-    pub fn abort(self) {
+    pub fn abort(&self) {
         self.task.abort();
         self.scanner.abort();
     }

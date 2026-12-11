@@ -131,3 +131,56 @@ async fn unplug_rescues_pending_uploads() {
     assert!(fake.file("/sdcard/DCIM/precious.txt").is_none());
     assert!(!mounted_at(&mp));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts a real NFS volume; run with `pnpm test:mount`"]
+async fn bounded_unmount_rescues_uploads_that_miss_the_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = std::fs::canonicalize(tmp.path()).unwrap();
+    let fake = Arc::new(FakeDeviceFs::new("/sdcard"));
+    fake.add_dir("/sdcard/DCIM");
+    fake.set_push_delay(Some(Duration::from_secs(60)));
+    let options = ZapFsOptions {
+        root: "/sdcard".into(),
+        cache_dir: tmp_path.join("cache"),
+        writeback_delay: Duration::from_secs(60),
+        listing_ttl: Duration::from_secs(1),
+        scan_debounce: ScanDebounce::default(),
+    };
+    let fs = ZapFs::new(fake.clone(), options).unwrap();
+    let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
+    let handle = mounter.mount("Zap Test Deadline", fs).await.unwrap();
+    let mp = handle.mount_point.clone();
+    let _guard = UnmountGuard(mp.clone());
+
+    let writer = mp.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(writer.join("DCIM/slow.txt"), b"late").unwrap();
+    })
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let result = handle
+        .unmount_within(Duration::from_millis(500))
+        .await
+        .ok()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        result.lost.contains(&"slow.txt".to_string()),
+        "{:?}",
+        result.lost
+    );
+    let rescued = result.rescued_to.expect("a rescue folder");
+    assert_eq!(
+        std::fs::read(rescued.join("DCIM/slow.txt")).unwrap(),
+        b"late"
+    );
+    assert!(fake.file("/sdcard/DCIM/slow.txt").is_none());
+    assert!(!mounted_at(&mp));
+}
