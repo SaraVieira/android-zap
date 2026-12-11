@@ -19,14 +19,6 @@ fn dd_command_uses_byte_offsets_and_status() {
 }
 
 #[test]
-fn tail_command_is_one_based() {
-    assert_eq!(
-        tail_range_command("/sdcard/a.jpg", 4096, 512),
-        "set -o pipefail; tail -c +4097 '/sdcard/a.jpg' 2>/dev/null | head -c 512; printf '__ZAP_RC=%03d' $?"
-    );
-}
-
-#[test]
 fn split_range_status_requires_exact_suffix() {
     assert_eq!(
         split_range_status(b"abc__ZAP_RC=000"),
@@ -48,21 +40,48 @@ fn split_range_status_requires_exact_suffix() {
 #[test]
 fn block_command_uses_block_units() {
     assert_eq!(
-        block_range_command("/sdcard/a.bin", 131072, 65536),
+        block_range_command("/sdcard/a.bin", 2, 1),
         "dd if='/sdcard/a.bin' bs=65536 skip=2 count=1 status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?"
     );
 }
 
 #[test]
-fn picks_range_mode() {
-    assert_eq!(pick_range_mode(true, 1, 2), RangeMode::Iflag);
-    assert_eq!(pick_range_mode(false, 65536, 131072), RangeMode::Blocks);
-    assert_eq!(pick_range_mode(false, 100, 65536), RangeMode::Tail);
-    assert_eq!(pick_range_mode(false, 65536, 100), RangeMode::Tail);
+fn block_window_aligned() {
+    assert_eq!(block_window(131072, 65536), (2, 1, 0));
+    assert_eq!(block_window(0, 16), (0, 1, 0));
+}
+
+#[test]
+fn block_window_unaligned() {
+    assert_eq!(block_window(1, 3), (0, 1, 1));
+    assert_eq!(block_window(100001, 777), (1, 1, 34465));
+}
+
+#[test]
+fn block_window_crosses_boundary() {
+    assert_eq!(block_window(65530, 20), (0, 2, 65530));
+    assert_eq!(block_window(65536, 65537), (1, 2, 0));
+}
+
+#[test]
+fn block_window_far_offset() {
+    assert_eq!(block_window(10_000_000_000, 100), (152587, 1, 58368));
+}
+
+#[test]
+fn slice_window_clamps_to_returned_bytes() {
+    let buf: Vec<u8> = (0..10).collect();
+    assert_eq!(slice_window(&buf, 2, 3), vec![2, 3, 4]);
+    assert_eq!(slice_window(&buf, 8, 5), vec![8, 9]);
+    assert_eq!(slice_window(&buf, 20, 5), Vec::<u8>::new());
 }
 
 #[test]
 fn probe_reads_iflag_support() {
+    assert_eq!(
+        iflag_probe_command(),
+        "dd if=/dev/zero bs=4 iflag=skip_bytes,count_bytes skip=1 count=1 status=none 2>/dev/null | wc -c"
+    );
     assert!(iflag_supported(b"1\n", 0));
     assert!(iflag_supported(b"       1", 0));
     assert!(!iflag_supported(b"0\n", 0));

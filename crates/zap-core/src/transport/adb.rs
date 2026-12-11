@@ -7,11 +7,14 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const STATUS_MARKER: &[u8] = b"\n__ZAP_RC=";
 const RANGE_MARKER: &[u8] = b"__ZAP_RC=";
 const RANGE_TRAILER_LEN: usize = 12;
+const IFLAG_UNKNOWN: u8 = 0;
+const IFLAG_YES: u8 = 1;
+const IFLAG_NO: u8 = 2;
 const BLOCK: u64 = 65536;
 const TEMP_SUFFIX: &str = ".zap-part";
 
@@ -46,25 +49,8 @@ pub(crate) fn split_range_status(out: &[u8]) -> Option<(Vec<u8>, i32)> {
     Some((out[..split].to_vec(), code))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RangeMode {
-    Iflag,
-    Blocks,
-    Tail,
-}
-
-pub(crate) fn pick_range_mode(iflag: bool, offset: u64, len: u32) -> RangeMode {
-    if iflag {
-        RangeMode::Iflag
-    } else if offset.is_multiple_of(BLOCK) && u64::from(len).is_multiple_of(BLOCK) {
-        RangeMode::Blocks
-    } else {
-        RangeMode::Tail
-    }
-}
-
 pub(crate) fn iflag_probe_command() -> &'static str {
-    "dd if=/dev/zero bs=4 iflag=count_bytes count=1 status=none 2>/dev/null | wc -c"
+    "dd if=/dev/zero bs=4 iflag=skip_bytes,count_bytes skip=1 count=1 status=none 2>/dev/null | wc -c"
 }
 
 pub(crate) fn iflag_supported(body: &[u8], code: i32) -> bool {
@@ -78,29 +64,24 @@ pub(crate) fn dd_range_command(path: &str, offset: u64, len: u32) -> String {
     )
 }
 
-pub(crate) fn block_range_command(path: &str, offset: u64, len: u32) -> String {
+pub(crate) fn block_range_command(path: &str, skip: u64, count: u64) -> String {
     format!(
-        "dd if={} bs=65536 skip={} count={} status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?",
-        shell_quote(path),
-        offset / BLOCK,
-        u64::from(len) / BLOCK
-    )
-}
-
-pub(crate) fn tail_range_command(path: &str, offset: u64, len: u32) -> String {
-    format!(
-        "set -o pipefail; tail -c +{} {} 2>/dev/null | head -c {len}; printf '__ZAP_RC=%03d' $?",
-        offset + 1,
+        "dd if={} bs=65536 skip={skip} count={count} status=none 2>/dev/null; printf '__ZAP_RC=%03d' $?",
         shell_quote(path)
     )
 }
 
-pub(crate) fn range_command(mode: RangeMode, path: &str, offset: u64, len: u32) -> String {
-    match mode {
-        RangeMode::Iflag => dd_range_command(path, offset, len),
-        RangeMode::Blocks => block_range_command(path, offset, len),
-        RangeMode::Tail => tail_range_command(path, offset, len),
-    }
+pub(crate) fn block_window(offset: u64, len: u32) -> (u64, u64, usize) {
+    let skip = offset / BLOCK;
+    let start = offset - skip * BLOCK;
+    let count = (start + u64::from(len)).div_ceil(BLOCK);
+    (skip, count, start as usize)
+}
+
+pub(crate) fn slice_window(buf: &[u8], start: usize, len: u32) -> Vec<u8> {
+    let begin = start.min(buf.len());
+    let end = start.saturating_add(len as usize).min(buf.len());
+    buf[begin..end].to_vec()
 }
 
 pub(crate) fn is_unexpected_empty(body_len: usize, len: u32, offset: u64, size: u64) -> bool {
@@ -174,14 +155,14 @@ pub(crate) fn map_adb(e: RustADBError) -> FsError {
 
 pub struct AdbFs {
     device: Arc<ADBUSBDevice>,
-    iflag: OnceLock<bool>,
+    iflag: AtomicU8,
 }
 
 impl AdbFs {
     pub fn new(device: ADBUSBDevice) -> Self {
         Self {
             device: Arc::new(device),
-            iflag: OnceLock::new(),
+            iflag: AtomicU8::new(IFLAG_UNKNOWN),
         }
     }
 
@@ -229,13 +210,21 @@ impl AdbFs {
     }
 
     async fn iflag_supported(&self) -> FsResult<bool> {
-        if let Some(supported) = self.iflag.get() {
-            return Ok(*supported);
+        match self.iflag.load(Ordering::Relaxed) {
+            IFLAG_YES => return Ok(true),
+            IFLAG_NO => return Ok(false),
+            _ => {}
         }
         let (body, code) = self.run_raw(iflag_probe_command()).await?;
         let supported = iflag_supported(&body, code);
-        let _ = self.iflag.set(supported);
+        let value = if supported { IFLAG_YES } else { IFLAG_NO };
+        self.iflag.store(value, Ordering::Relaxed);
         Ok(supported)
+    }
+
+    #[doc(hidden)]
+    pub fn force_block_reads(&self) {
+        self.iflag.store(IFLAG_NO, Ordering::Relaxed);
     }
 
     pub async fn model(&self) -> FsResult<String> {
@@ -280,10 +269,14 @@ impl DeviceFs for AdbFs {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let mode = pick_range_mode(self.iflag_supported().await?, offset, len);
-        let (body, code) = self
-            .range_raw(range_command(mode, path, offset, len))
-            .await?;
+        let (command, start) = if self.iflag_supported().await? {
+            (dd_range_command(path, offset, len), 0)
+        } else {
+            let (skip, count, start) = block_window(offset, len);
+            (block_range_command(path, skip, count), start)
+        };
+        let (raw, code) = self.range_raw(command).await?;
+        let body = slice_window(&raw, start, len);
         if code != 0 {
             self.stat(path).await?;
             return Err(FsError::Other(format!("read failed with status {code}")));

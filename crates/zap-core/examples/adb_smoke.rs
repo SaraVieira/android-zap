@@ -33,5 +33,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         println!("Pulled {} bytes", std::fs::metadata(&local)?.len());
     }
+    verify_ranges(&fs).await?;
+    Ok(())
+}
+
+async fn verify_ranges(fs: &AdbFs) -> Result<(), Box<dyn std::error::Error>> {
+    let downloads = fs.list("/sdcard/Download").await?;
+    let Some(file) = downloads
+        .iter()
+        .find(|e| e.kind == EntryKind::File && e.size > 200 * 1024)
+    else {
+        println!("No file over 200 KB in Download, skipping range checks");
+        return Ok(());
+    };
+    let path = format!("/sdcard/Download/{}", file.name);
+    let size = file.size;
+    println!("Range check file size: {size}");
+    let local = std::env::temp_dir().join("zap-smoke-range.bin");
+    fs.pull_to(&path, &local, Arc::new(Transfer::default()))
+        .await?;
+    let full = std::fs::read(&local)?;
+    std::fs::remove_file(&local)?;
+    println!("Pulled size matches listing: {}", full.len() as u64 == size);
+    let ranges: [(u64, u32); 5] = [
+        (0, 16),
+        (1, 3),
+        (65536, 65536),
+        (100001, 777),
+        (size - 10, 100),
+    ];
+    for forced in [false, true] {
+        if forced {
+            fs.force_block_reads();
+        }
+        let mut all = true;
+        for (offset, len) in ranges {
+            let got = fs.read_range(&path, offset, len).await?;
+            let start = offset as usize;
+            let end = (start + len as usize).min(full.len());
+            let ok = got == full[start..end];
+            all &= ok;
+            println!(
+                "  offset {offset} len {len}: got {} bytes, match {ok}",
+                got.len()
+            );
+        }
+        println!("Range reads (forced blocks: {forced}) all match: {all}");
+    }
     Ok(())
 }
