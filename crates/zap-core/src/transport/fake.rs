@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ pub struct FakeDeviceFs {
     pub push_calls: AtomicUsize,
     pub read_range_calls: AtomicUsize,
     pub scans: Mutex<Vec<Vec<String>>>,
+    scan_error: AtomicBool,
 }
 
 impl FakeDeviceFs {
@@ -65,6 +66,10 @@ impl FakeDeviceFs {
             .get(path)
             .filter(|n| n.kind == EntryKind::File)
             .map(|n| n.data.clone())
+    }
+
+    pub fn set_scan_error(&self, failing: bool) {
+        self.scan_error.store(failing, Ordering::SeqCst);
     }
 
     pub fn scanned_paths(&self) -> Vec<String> {
@@ -260,6 +265,9 @@ impl DeviceFs for FakeDeviceFs {
 
     async fn media_scan(&self, paths: &[String]) -> FsResult<()> {
         self.scans.lock().unwrap().push(paths.to_vec());
+        if self.scan_error.load(Ordering::SeqCst) {
+            return Err(FsError::Other("scan failed".into()));
+        }
         Ok(())
     }
 }

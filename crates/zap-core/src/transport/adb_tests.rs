@@ -289,45 +289,6 @@ fn file_uri_percent_encodes_all_but_unreserved_and_slash() {
     assert_eq!(file_uri("/a/Az09-._~"), "file:///a/Az09-._~");
 }
 
-fn files_in(dir: &str, count: usize) -> Vec<String> {
-    (0..count).map(|i| format!("{dir}/f{i}.jpg")).collect()
-}
-
-#[test]
-fn scan_targets_keeps_files_below_the_threshold() {
-    let paths = files_in("/sdcard/DCIM", 19);
-    assert_eq!(scan_targets(&paths), paths);
-}
-
-#[test]
-fn scan_targets_scans_the_folder_at_the_threshold() {
-    let paths = files_in("/sdcard/DCIM", 20);
-    assert_eq!(scan_targets(&paths), vec!["/sdcard/DCIM".to_string()]);
-}
-
-#[test]
-fn scan_targets_coalesces_per_folder() {
-    let mut paths = vec!["/sdcard/Download/a.png".to_string()];
-    paths.extend(files_in("/sdcard/DCIM", 25));
-    paths.push("/sdcard/Download/b.png".to_string());
-    assert_eq!(
-        scan_targets(&paths),
-        vec![
-            "/sdcard/Download/a.png".to_string(),
-            "/sdcard/Download/b.png".to_string(),
-            "/sdcard/DCIM".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn scan_targets_counts_each_path_once() {
-    let mut paths = files_in("/sdcard/DCIM", 19);
-    paths.extend(files_in("/sdcard/DCIM", 19));
-    assert_eq!(scan_targets(&paths), files_in("/sdcard/DCIM", 19));
-    assert!(scan_targets(&[]).is_empty());
-}
-
 #[test]
 fn scan_command_joins_quoted_broadcasts() {
     let targets = vec![
@@ -338,4 +299,24 @@ fn scan_command_joins_quoted_broadcasts() {
         scan_command(&targets),
         "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/Download/ZIIIIP%20%281%29.png'; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/DCIM'"
     );
+}
+
+#[test]
+fn scan_command_keeps_hostile_names_inert() {
+    let targets = vec![
+        "/sdcard/a\nb.png".to_string(),
+        "/sdcard/$(reboot)`x`.png".to_string(),
+        "/sdcard/back\\slash.png".to_string(),
+        "/sdcard/it's.png".to_string(),
+    ];
+    let command = scan_command(&targets);
+    assert_eq!(
+        command,
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/a%0Ab.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/%24%28reboot%29%60x%60.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/back%5Cslash.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/it%27s.png'"
+    );
+    assert!(!command.contains(['\n', '$', '\\', '`', '(', ')']));
+    assert_eq!(command.matches('\'').count(), 2 * targets.len());
 }

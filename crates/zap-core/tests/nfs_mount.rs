@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zap_core::mounter::{Mounter, mounted_at};
 use zap_core::transport::fake::FakeDeviceFs;
-use zap_core::vfs::{ZapFs, ZapFsOptions};
+use zap_core::vfs::{ScanDebounce, ZapFs, ZapFsOptions};
 
 struct UnmountGuard(PathBuf);
 
@@ -34,6 +34,7 @@ async fn finder_style_operations_through_a_real_mount() {
         cache_dir: tmp_path.join("cache"),
         writeback_delay: Duration::from_millis(100),
         listing_ttl: Duration::from_secs(1),
+        scan_debounce: ScanDebounce::default(),
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
@@ -70,6 +71,11 @@ async fn finder_style_operations_through_a_real_mount() {
     assert_eq!(fake.file("/sdcard/DCIM/renamed.txt").unwrap(), b"hello");
     assert_eq!(fake.file("/sdcard/Music/t49.mp3").unwrap().len(), 4096);
     assert_eq!(fake.file("/sdcard/big.bin").unwrap().len(), 3_000_000);
+    assert!(
+        fake.scanned_paths()
+            .contains(&"/sdcard/big.bin".to_string()),
+        "the last upload is media scanned before unmount returns"
+    );
     let paths = fake.paths();
     assert!(
         paths
@@ -95,6 +101,7 @@ async fn unplug_rescues_pending_uploads() {
         cache_dir: tmp_path.join("cache"),
         writeback_delay: Duration::from_secs(60),
         listing_ttl: Duration::from_secs(1),
+        scan_debounce: ScanDebounce::default(),
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));

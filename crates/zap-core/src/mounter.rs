@@ -268,8 +268,8 @@ impl MountHandle {
             if let Some(reason) = failure {
                 return Err((self, reason));
             }
-            self.flusher.stop().await;
             self.fs.flush_all().await;
+            self.flusher.stop().await;
         }
         let lost = self.fs.pending_names();
         let mut rescued_to = None;

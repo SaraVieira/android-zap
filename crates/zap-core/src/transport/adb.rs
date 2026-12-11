@@ -1,9 +1,8 @@
 use super::parse::{classify_stderr, parse_stat_line, shell_quote};
-use super::{DeviceFs, Entry, FsError, FsResult, ProgressWriter, Transfer, parent_and_name};
+use super::{DeviceFs, Entry, FsError, FsResult, ProgressWriter, Transfer};
 use adb_client::usb::ADBUSBDevice;
 use adb_client::{ADBDeviceExt, RustADBError};
 use async_trait::async_trait;
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -21,7 +20,6 @@ const BLOCK: u64 = 65536;
 const TEMP_SUFFIX: &str = ".zap-part";
 const SDCARD: &str = "/sdcard";
 const MEDIA_ROOT: &str = "/storage/emulated/0";
-const SCAN_DIR_THRESHOLD: usize = 20;
 const SCAN_ACTION: &str = "android.intent.action.MEDIA_SCANNER_SCAN_FILE";
 
 pub(crate) fn with_status(command: &str) -> String {
@@ -158,31 +156,6 @@ pub(crate) fn file_uri(path: &str) -> String {
         }
     }
     uri
-}
-
-pub(crate) fn scan_targets(paths: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for path in paths {
-        if !seen.insert(path.as_str()) {
-            continue;
-        }
-        let parent = parent_and_name(path).0;
-        match groups.iter_mut().find(|(dir, _)| *dir == parent) {
-            Some((_, members)) => members.push(path.clone()),
-            None => groups.push((parent, vec![path.clone()])),
-        }
-    }
-    groups
-        .into_iter()
-        .flat_map(|(dir, members)| {
-            if members.len() >= SCAN_DIR_THRESHOLD {
-                vec![dir]
-            } else {
-                members
-            }
-        })
-        .collect()
 }
 
 pub(crate) fn scan_command(targets: &[String]) -> String {
@@ -407,12 +380,11 @@ impl DeviceFs for AdbFs {
     }
 
     async fn media_scan(&self, paths: &[String]) -> FsResult<()> {
-        let targets = scan_targets(paths);
-        if targets.is_empty() {
+        if paths.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.run(&scan_command(&targets)).await {
-            tracing::warn!(error = %e, targets = targets.len(), "media scan failed");
+        if let Err(e) = self.run(&scan_command(paths)).await {
+            tracing::warn!(error = %e, targets = paths.len(), "media scan failed");
         }
         Ok(())
     }

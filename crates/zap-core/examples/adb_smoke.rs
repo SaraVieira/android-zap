@@ -108,10 +108,20 @@ async fn media_scan_test(fs: &AdbFs) -> Result<(), Box<dyn std::error::Error>> {
     }
     let local = std::env::temp_dir().join("zap-scan-test.png");
     std::fs::write(&local, PNG_1X1)?;
-    fs.push_from(&local, SCAN_TEST_PATH).await?;
-    std::fs::remove_file(&local)?;
+    let pushed = fs.push_from(&local, SCAN_TEST_PATH).await;
+    let _ = std::fs::remove_file(&local);
+    pushed?;
     let paths = vec![SCAN_TEST_PATH.to_string()];
-    fs.media_scan(&paths).await?;
+    let result = scan_round_trip(fs, &paths).await;
+    if result.is_err() {
+        let _ = fs.remove_file(SCAN_TEST_PATH).await;
+        let _ = fs.media_scan(&paths).await;
+    }
+    result
+}
+
+async fn scan_round_trip(fs: &AdbFs, paths: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    fs.media_scan(paths).await?;
     println!("Pushed and scanned {SCAN_TEST_PATH}");
     tokio::time::sleep(Duration::from_secs(3)).await;
     println!(
@@ -119,7 +129,7 @@ async fn media_scan_test(fs: &AdbFs) -> Result<(), Box<dyn std::error::Error>> {
         fs.shell_output(SCAN_TEST_QUERY).await?.trim()
     );
     fs.remove_file(SCAN_TEST_PATH).await?;
-    fs.media_scan(&paths).await?;
+    fs.media_scan(paths).await?;
     println!("Removed and scanned {SCAN_TEST_PATH}");
     tokio::time::sleep(Duration::from_secs(3)).await;
     println!(
