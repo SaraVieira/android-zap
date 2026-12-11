@@ -29,9 +29,10 @@ fn write_to_unknown_path_is_error() {
 fn due_only_after_idle_delay() {
     let (_d, wb) = writeback(50);
     wb.create_empty("/sdcard/a").unwrap();
+    let t = Instant::now();
     wb.write("/sdcard/a", 0, b"x").unwrap();
-    assert!(wb.due(Instant::now()).is_empty());
-    let later = Instant::now() + Duration::from_millis(60);
+    assert!(wb.due(t).is_empty());
+    let later = t + Duration::from_millis(60);
     assert_eq!(wb.due(later).len(), 1);
     assert!(
         wb.due(later).is_empty(),
@@ -95,4 +96,70 @@ fn discard_deletes_temp() {
     wb.discard("/sdcard/a");
     assert!(!temp.exists());
     assert_eq!(wb.count(), 0);
+}
+
+#[test]
+fn adopt_during_upload_is_not_handed_out_until_old_completes() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let old = wb.due(Instant::now()).remove(0);
+    let new_temp = wb.new_temp_path();
+    std::fs::write(&new_temp, b"new").unwrap();
+    wb.adopt("/a", new_temp.clone()).unwrap();
+    assert!(wb.due(Instant::now()).is_empty());
+    assert!(wb.all_idle().is_empty());
+    wb.complete(&old);
+    assert!(wb.is_pending("/a"));
+    assert!(new_temp.exists());
+    let next = wb.due(Instant::now()).remove(0);
+    assert_ne!(next.generation, old.generation);
+    assert_eq!(next.temp, new_temp);
+}
+
+#[test]
+fn rename_onto_in_flight_path_is_not_handed_out() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let old = wb.due(Instant::now()).remove(0);
+    wb.create_empty("/b").unwrap();
+    wb.rename("/b", "/a");
+    assert!(wb.due(Instant::now()).is_empty());
+    wb.failed(&old);
+    assert_eq!(wb.due(Instant::now()).len(), 1);
+}
+
+#[test]
+fn is_in_flight_tracks_lifecycle() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    assert!(!wb.is_in_flight("/a"));
+    let item = wb.due(Instant::now()).remove(0);
+    assert!(wb.is_in_flight("/a"));
+    wb.complete(&item);
+    assert!(!wb.is_in_flight("/a"));
+    wb.create_empty("/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    wb.failed(&item);
+    assert!(!wb.is_in_flight("/a"));
+}
+
+#[test]
+fn rename_to_self_is_noop() {
+    let (_d, wb) = writeback(1000);
+    wb.create_empty("/a").unwrap();
+    let temp = wb.all_idle().remove(0).temp;
+    wb.rename("/a", "/a");
+    assert!(wb.is_pending("/a"));
+    assert!(temp.exists());
+}
+
+#[test]
+fn failed_write_still_invalidates_in_flight_generation() {
+    let (_d, wb) = writeback(0);
+    wb.create_empty("/a").unwrap();
+    let item = wb.due(Instant::now()).remove(0);
+    std::fs::remove_file(&item.temp).unwrap();
+    assert!(wb.write("/a", 0, b"x").is_err());
+    wb.complete(&item);
+    assert!(wb.is_pending("/a"));
 }

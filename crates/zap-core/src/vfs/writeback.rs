@@ -20,13 +20,18 @@ struct Pending {
     mtime: u32,
     last_write: Instant,
     generation: u64,
-    uploading: bool,
+}
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<String, Pending>,
+    in_flight: HashMap<String, u64>,
 }
 
 pub struct WriteBack {
     dir: PathBuf,
     delay: Duration,
-    pending: Mutex<HashMap<String, Pending>>,
+    state: Mutex<State>,
     counter: AtomicU64,
 }
 
@@ -47,7 +52,7 @@ impl WriteBack {
         Ok(Self {
             dir,
             delay,
-            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::default()),
             counter: AtomicU64::new(0),
         })
     }
@@ -61,18 +66,19 @@ impl WriteBack {
     }
 
     pub fn is_pending(&self, path: &str) -> bool {
-        self.pending.lock().unwrap().contains_key(path)
+        self.state.lock().unwrap().pending.contains_key(path)
     }
 
     pub fn count(&self) -> usize {
-        self.pending.lock().unwrap().len()
+        self.state.lock().unwrap().pending.len()
     }
 
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .pending
+            .state
             .lock()
             .unwrap()
+            .pending
             .keys()
             .map(|p| parent_and_name(p).1)
             .collect();
@@ -94,12 +100,12 @@ impl WriteBack {
             mtime: now_secs(),
             last_write: Instant::now(),
             generation: self.next(),
-            uploading: false,
         };
         let old = self
-            .pending
+            .state
             .lock()
             .unwrap()
+            .pending
             .insert(path.to_string(), pending);
         if let Some(old) = old {
             let _ = std::fs::remove_file(old.temp);
@@ -114,33 +120,33 @@ impl WriteBack {
     }
 
     pub fn write(&self, path: &str, offset: u64, data: &[u8]) -> io::Result<u64> {
+        let mut state = self.state.lock().unwrap();
         let generation = self.next();
-        let mut all = self.pending.lock().unwrap();
-        let pending = all.get_mut(path).ok_or_else(not_pending)?;
+        let pending = state.pending.get_mut(path).ok_or_else(not_pending)?;
+        Self::touch(pending, generation);
         let mut file = OpenOptions::new().write(true).open(&pending.temp)?;
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(data)?;
         pending.size = pending.size.max(offset + data.len() as u64);
-        Self::touch(pending, generation);
         Ok(pending.size)
     }
 
     pub fn truncate(&self, path: &str, size: u64) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
         let generation = self.next();
-        let mut all = self.pending.lock().unwrap();
-        let pending = all.get_mut(path).ok_or_else(not_pending)?;
+        let pending = state.pending.get_mut(path).ok_or_else(not_pending)?;
+        Self::touch(pending, generation);
         OpenOptions::new()
             .write(true)
             .open(&pending.temp)?
             .set_len(size)?;
         pending.size = size;
-        Self::touch(pending, generation);
         Ok(())
     }
 
     pub fn read(&self, path: &str, offset: u64, count: u32) -> io::Result<Option<(Vec<u8>, bool)>> {
-        let all = self.pending.lock().unwrap();
-        let Some(pending) = all.get(path) else {
+        let state = self.state.lock().unwrap();
+        let Some(pending) = state.pending.get(path) else {
             return Ok(None);
         };
         let start = offset.min(pending.size);
@@ -153,16 +159,18 @@ impl WriteBack {
     }
 
     pub fn attr(&self, path: &str) -> Option<(u64, u32)> {
-        self.pending
+        self.state
             .lock()
             .unwrap()
+            .pending
             .get(path)
             .map(|p| (p.size, p.mtime))
     }
 
     pub fn children(&self, dir: &str) -> Vec<(String, u64, u32)> {
-        let all = self.pending.lock().unwrap();
-        let mut children: Vec<(String, u64, u32)> = all
+        let state = self.state.lock().unwrap();
+        let mut children: Vec<(String, u64, u32)> = state
+            .pending
             .iter()
             .filter(|(k, _)| parent_and_name(k).0 == dir)
             .map(|(k, p)| (parent_and_name(k).1, p.size, p.mtime))
@@ -172,8 +180,12 @@ impl WriteBack {
     }
 
     pub fn rename(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
         let prefix = format!("{from}/");
-        let mut all = self.pending.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        let all = &mut state.pending;
         if let Some(old) = all.remove(to) {
             let _ = std::fs::remove_file(old.temp);
         }
@@ -184,7 +196,6 @@ impl WriteBack {
             .collect();
         for old_path in moved {
             if let Some(mut pending) = all.remove(&old_path) {
-                pending.uploading = false;
                 pending.generation = self.next();
                 all.insert(format!("{to}{}", &old_path[from.len()..]), pending);
             }
@@ -192,7 +203,7 @@ impl WriteBack {
     }
 
     pub fn discard(&self, path: &str) {
-        if let Some(pending) = self.pending.lock().unwrap().remove(path) {
+        if let Some(pending) = self.state.lock().unwrap().pending.remove(path) {
             let _ = std::fs::remove_file(pending.temp);
         }
     }
@@ -206,37 +217,44 @@ impl WriteBack {
     }
 
     fn take(&self, ready: impl Fn(&Pending) -> bool) -> Vec<DueItem> {
-        let mut all = self.pending.lock().unwrap();
-        all.iter_mut()
-            .filter(|(_, p)| !p.uploading && ready(p))
-            .map(|(path, p)| {
-                p.uploading = true;
-                DueItem {
+        let mut guard = self.state.lock().unwrap();
+        let State { pending, in_flight } = &mut *guard;
+        let mut items = Vec::new();
+        for (path, p) in pending.iter() {
+            if !in_flight.contains_key(path) && ready(p) {
+                in_flight.insert(path.clone(), p.generation);
+                items.push(DueItem {
                     path: path.clone(),
                     temp: p.temp.clone(),
                     generation: p.generation,
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        items
+    }
+
+    pub fn is_in_flight(&self, path: &str) -> bool {
+        self.state.lock().unwrap().in_flight.contains_key(path)
     }
 
     pub fn complete(&self, item: &DueItem) {
-        let mut all = self.pending.lock().unwrap();
-        let unchanged = all
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight.get(&item.path) == Some(&item.generation) {
+            state.in_flight.remove(&item.path);
+        }
+        let unchanged = state
+            .pending
             .get(&item.path)
             .is_some_and(|p| p.generation == item.generation);
-        if unchanged {
-            if let Some(pending) = all.remove(&item.path) {
-                let _ = std::fs::remove_file(pending.temp);
-            }
-        } else if let Some(pending) = all.get_mut(&item.path) {
-            pending.uploading = false;
+        if unchanged && let Some(pending) = state.pending.remove(&item.path) {
+            let _ = std::fs::remove_file(pending.temp);
         }
     }
 
     pub fn failed(&self, item: &DueItem) {
-        if let Some(pending) = self.pending.lock().unwrap().get_mut(&item.path) {
-            pending.uploading = false;
+        let mut state = self.state.lock().unwrap();
+        if state.in_flight.get(&item.path) == Some(&item.generation) {
+            state.in_flight.remove(&item.path);
         }
     }
 }
