@@ -2,7 +2,7 @@ use crate::vfs::{Flusher, ZapFs};
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use std::ffi::CStr;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
@@ -245,6 +245,21 @@ impl Mounter {
 
 impl MountHandle {
     pub async fn unmount(self, force: bool) -> Result<Unmounted, (MountHandle, String)> {
+        self.unmount_with(force, None).await
+    }
+
+    pub async fn unmount_within(
+        self,
+        flush_deadline: Duration,
+    ) -> Result<Unmounted, (MountHandle, String)> {
+        self.unmount_with(false, Some(flush_deadline)).await
+    }
+
+    async fn unmount_with(
+        self,
+        force: bool,
+        flush_deadline: Option<Duration>,
+    ) -> Result<Unmounted, (MountHandle, String)> {
         if force {
             self.flusher.abort();
             force_unmount(&self.mount_point).await;
@@ -268,8 +283,21 @@ impl MountHandle {
             if let Some(reason) = failure {
                 return Err((self, reason));
             }
-            self.flusher.stop().await;
-            self.fs.flush_all().await;
+            let flush = async {
+                self.flusher.stop().await;
+                self.fs.flush_all().await;
+            };
+            match flush_deadline {
+                None => flush.await,
+                Some(deadline) => {
+                    if tokio::time::timeout(deadline, flush).await.is_err() {
+                        tracing::warn!(
+                            "flushing {} timed out; rescuing pending uploads",
+                            self.mount_point.display()
+                        );
+                    }
+                }
+            }
         }
         let lost = self.fs.pending_names();
         let mut rescued_to = None;

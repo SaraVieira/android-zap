@@ -3,7 +3,7 @@ pub mod names;
 pub mod usb;
 
 use crate::config::Config;
-use crate::mounter::{MountHandle, Mounter, sanitize_volume_name};
+use crate::mounter::{MountHandle, Mounter, Unmounted, sanitize_volume_name};
 use crate::transport::DeviceFs;
 use crate::transport::adb::AdbFs;
 use crate::vfs::{ZapFs, ZapFsOptions};
@@ -12,15 +12,26 @@ use adb_client::usb::{ADBUSBDevice, USBTransport};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinSet;
 use usb::UsbKind;
 
 const DEVICE_ROOT: &str = "/sdcard";
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const AUTH_HINT_DELAY: Duration = Duration::from_millis(1500);
 const FALLBACK_NAME: &str = "Android phone";
+const AUTH_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+const SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(8);
+const SHUTDOWN_TEARDOWN_DEADLINE: Duration = Duration::from_secs(5);
+const SHUTTING_DOWN: &str = "Shutting down";
+const DEVICE_BUSY: &str = "Device is busy";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(
@@ -79,6 +90,9 @@ struct Slot {
     mount: Option<MountHandle>,
     retry_at: Option<Instant>,
     busy: bool,
+    generation: u64,
+    auth_attempts: u32,
+    auth_stalled: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,10 +102,10 @@ enum Gate {
     Proceed,
 }
 
-fn mount_gate(has_mount: bool, busy: bool, state: &DeviceState) -> Gate {
+fn mount_gate(has_mount: bool, busy: bool) -> Gate {
     if has_mount {
         Gate::AlreadyMounted
-    } else if busy || *state == DeviceState::Ejecting {
+    } else if busy {
         Gate::Busy
     } else {
         Gate::Proceed
@@ -99,19 +113,51 @@ fn mount_gate(has_mount: bool, busy: bool, state: &DeviceState) -> Gate {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum EjectGate {
+enum EjectGate<T> {
     NotMounted,
     Busy,
-    Proceed,
+    Proceed(T),
 }
 
-fn eject_gate(has_mount: bool, busy: bool) -> EjectGate {
+fn eject_gate<T>(mount: &mut Option<T>, busy: bool) -> EjectGate<T> {
     if busy {
-        EjectGate::Busy
-    } else if has_mount {
-        EjectGate::Proceed
-    } else {
-        EjectGate::NotMounted
+        return EjectGate::Busy;
+    }
+    match mount.take() {
+        Some(handle) => EjectGate::Proceed(handle),
+        None => EjectGate::NotMounted,
+    }
+}
+
+fn auth_retry_delay(attempt: u32) -> Option<Duration> {
+    AUTH_RETRY_DELAYS.get(attempt as usize).copied()
+}
+
+fn taken_names(
+    active: impl IntoIterator<Item = String>,
+    tearing_down: &HashSet<String>,
+) -> Vec<String> {
+    active
+        .into_iter()
+        .chain(tearing_down.iter().cloned())
+        .collect()
+}
+
+fn slot_mut<'a>(
+    slots: &'a mut HashMap<String, Slot>,
+    key: &str,
+    generation: u64,
+) -> Option<&'a mut Slot> {
+    slots.get_mut(key).filter(|s| s.generation == generation)
+}
+
+fn report_lost(notices: &mpsc::UnboundedSender<Notice>, name: String, done: &Unmounted) {
+    if !done.lost.is_empty() {
+        let _ = notices.send(Notice::UploadsLost {
+            name,
+            files: done.lost.clone(),
+            saved_to: done.rescued_to.clone(),
+        });
     }
 }
 
@@ -123,6 +169,10 @@ pub struct DeviceManager {
     mounter: Arc<Mounter>,
     paths: Arc<ManagerPaths>,
     config: Arc<RwLock<Config>>,
+    generations: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    tearing_down: Arc<std::sync::Mutex<HashSet<String>>>,
+    teardowns: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl DeviceManager {
@@ -140,6 +190,10 @@ impl DeviceManager {
             )),
             paths: Arc::new(paths),
             config: Arc::new(RwLock::new(config)),
+            generations: Arc::new(AtomicU64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            tearing_down: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            teardowns: Arc::new(Mutex::new(JoinSet::new())),
         };
         (manager, notice_rx)
     }
@@ -185,7 +239,14 @@ impl DeviceManager {
         }
     }
 
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     async fn tick(&self, context: &rusb::Context) {
+        if self.is_shutting_down() {
+            return;
+        }
         let known: HashSet<String> = self.slots.lock().await.keys().cloned().collect();
         let scan_context = context.clone();
         let found =
@@ -202,7 +263,7 @@ impl DeviceManager {
             .collect();
         for key in gone {
             if let Some(slot) = slots.remove(&key) {
-                self.release(slot);
+                self.release(slot).await;
             }
         }
         let now = Instant::now();
@@ -212,7 +273,7 @@ impl DeviceManager {
                 .is_some_and(|s| s.kind != candidate.kind)
                 && let Some(slot) = slots.remove(&candidate.key)
             {
-                self.release(slot);
+                self.release(slot).await;
             }
             match slots.get_mut(&candidate.key) {
                 None => {
@@ -232,10 +293,16 @@ impl DeviceManager {
                         mount: None,
                         retry_at: None,
                         busy: false,
+                        generation: self.generations.fetch_add(1, Ordering::SeqCst),
+                        auth_attempts: 0,
+                        auth_stalled: false,
                     };
+                    let generation = slot.generation;
                     slots.insert(candidate.key.clone(), slot);
                     match candidate.kind {
-                        UsbKind::Adb => self.spawn_connect(candidate.key, candidate.device),
+                        UsbKind::Adb => {
+                            self.spawn_connect(candidate.key, generation, candidate.device)
+                        }
                         UsbKind::NeedsDebugging => {
                             let _ = self.notice_tx.send(Notice::NeedsDebugging);
                         }
@@ -244,8 +311,10 @@ impl DeviceManager {
                 Some(slot) => {
                     if slot.kind == UsbKind::Adb && slot.retry_at.is_some_and(|t| t <= now) {
                         slot.retry_at = None;
-                        slot.state = DeviceState::Connecting;
-                        self.spawn_connect(candidate.key, candidate.device);
+                        if slot.state != DeviceState::AwaitingAuth {
+                            slot.state = DeviceState::Connecting;
+                        }
+                        self.spawn_connect(candidate.key, slot.generation, candidate.device);
                     }
                 }
             }
@@ -260,30 +329,32 @@ impl DeviceManager {
         self.publish(&slots);
     }
 
-    fn release(&self, slot: Slot) {
+    async fn release(&self, slot: Slot) {
         if let Some(mount) = slot.mount {
-            let notices = self.notice_tx.clone();
-            let name = slot.name;
-            tokio::spawn(async move {
-                if let Ok(done) = mount.unmount(true).await
-                    && !done.lost.is_empty()
-                {
-                    let _ = notices.send(Notice::UploadsLost {
-                        name,
-                        files: done.lost,
-                        saved_to: done.rescued_to,
-                    });
-                }
-            });
+            self.spawn_teardown(slot.name, mount).await;
         }
     }
 
-    fn spawn_connect(&self, key: String, device: rusb::Device<rusb::Context>) {
-        let me = self.clone();
-        tokio::spawn(async move { me.connect(key, device).await });
+    async fn spawn_teardown(&self, name: String, handle: MountHandle) {
+        self.tearing_down.lock().unwrap().insert(name.clone());
+        let tearing_down = self.tearing_down.clone();
+        let notices = self.notice_tx.clone();
+        let mut teardowns = self.teardowns.lock().await;
+        while teardowns.try_join_next().is_some() {}
+        teardowns.spawn(async move {
+            if let Ok(done) = handle.unmount(true).await {
+                report_lost(&notices, name.clone(), &done);
+            }
+            tearing_down.lock().unwrap().remove(&name);
+        });
     }
 
-    async fn connect(&self, key: String, device: rusb::Device<rusb::Context>) {
+    fn spawn_connect(&self, key: String, generation: u64, device: rusb::Device<rusb::Context>) {
+        let me = self.clone();
+        tokio::spawn(async move { me.connect(key, generation, device).await });
+    }
+
+    async fn connect(&self, key: String, generation: u64, device: rusb::Device<rusb::Context>) {
         let app_dir = self.paths.app_dir.clone();
         let resolved = tokio::task::spawn_blocking(move || {
             keys::resolve_adb_key(std::env::home_dir().as_deref(), &app_dir)
@@ -296,7 +367,7 @@ impl DeviceManager {
             Err(e) => {
                 let message = format!("Could not create ADB key: {e}");
                 return self
-                    .set_state(&key, DeviceState::Error { message }, None)
+                    .set_state(&key, generation, DeviceState::Error { message }, None)
                     .await;
             }
         };
@@ -305,8 +376,13 @@ impl DeviceManager {
             let key = key.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(AUTH_HINT_DELAY).await;
-                me.replace_state(&key, &DeviceState::Connecting, DeviceState::AwaitingAuth)
-                    .await;
+                me.replace_state(
+                    &key,
+                    generation,
+                    &DeviceState::Connecting,
+                    DeviceState::AwaitingAuth,
+                )
+                .await;
             })
         };
         let result = tokio::task::spawn_blocking(move || {
@@ -315,23 +391,27 @@ impl DeviceManager {
         .await;
         hint.abort();
         match result {
-            Ok(Ok(device)) => self.on_connected(&key, AdbFs::new(device)).await,
-            Ok(Err(RustADBError::DeviceBusy)) => {
-                self.set_state(&key, DeviceState::Busy, Some(Duration::from_secs(5)))
+            Ok(Ok(device)) => {
+                self.on_connected(&key, generation, AdbFs::new(device))
                     .await
             }
-            Ok(Err(RustADBError::UsbError(rusb::Error::Timeout))) => {
+            Ok(Err(RustADBError::DeviceBusy)) => {
                 self.set_state(
                     &key,
-                    DeviceState::AwaitingAuth,
-                    Some(Duration::from_secs(10)),
+                    generation,
+                    DeviceState::Busy,
+                    Some(Duration::from_secs(5)),
                 )
                 .await
+            }
+            Ok(Err(RustADBError::UsbError(rusb::Error::Timeout))) => {
+                self.auth_timed_out(&key, generation).await
             }
             Ok(Err(e)) => {
                 let message = e.to_string();
                 self.set_state(
                     &key,
+                    generation,
                     DeviceState::Error { message },
                     Some(Duration::from_secs(5)),
                 )
@@ -341,6 +421,7 @@ impl DeviceManager {
                 let message = e.to_string();
                 self.set_state(
                     &key,
+                    generation,
                     DeviceState::Error { message },
                     Some(Duration::from_secs(5)),
                 )
@@ -349,15 +430,27 @@ impl DeviceManager {
         }
     }
 
-    async fn on_connected(&self, key: &str, fs: AdbFs) {
+    async fn auth_timed_out(&self, key: &str, generation: u64) {
+        let mut slots = self.slots.lock().await;
+        if let Some(slot) = slot_mut(&mut slots, key, generation) {
+            let delay = auth_retry_delay(slot.auth_attempts);
+            slot.auth_attempts = slot.auth_attempts.saturating_add(1);
+            slot.auth_stalled = delay.is_none();
+            slot.state = DeviceState::AwaitingAuth;
+            slot.retry_at = delay.map(|d| Instant::now() + d);
+        }
+        self.publish(&slots);
+    }
+
+    async fn on_connected(&self, key: &str, generation: u64, fs: AdbFs) {
         let model = match fs.model().await {
             Ok(model) => model,
             Err(crate::transport::FsError::Disconnected) => {
-                let message = "Reconnecting…".to_string();
                 return self
                     .set_state(
                         key,
-                        DeviceState::Error { message },
+                        generation,
+                        DeviceState::Connecting,
                         Some(Duration::from_secs(2)),
                     )
                     .await;
@@ -366,12 +459,13 @@ impl DeviceManager {
         };
         {
             let mut slots = self.slots.lock().await;
-            let taken: Vec<String> = slots
+            let active: Vec<String> = slots
                 .iter()
                 .filter(|(k, s)| k.as_str() != key && s.fs.is_some())
                 .map(|(_, s)| s.name.clone())
                 .collect();
-            let Some(slot) = slots.get_mut(key) else {
+            let taken = taken_names(active, &self.tearing_down.lock().unwrap());
+            let Some(slot) = slot_mut(&mut slots, key, generation) else {
                 return;
             };
             let base = if model.is_empty() {
@@ -382,6 +476,8 @@ impl DeviceManager {
             slot.name = names::unique_name(&sanitize_volume_name(&base), &taken);
             slot.fs = Some(Arc::new(fs));
             slot.state = DeviceState::Ready;
+            slot.auth_attempts = 0;
+            slot.auth_stalled = false;
             self.publish(&slots);
         }
         if self.config().auto_mount {
@@ -390,15 +486,25 @@ impl DeviceManager {
     }
 
     pub async fn mount(&self, id: &str) -> Result<(), String> {
+        if self.is_shutting_down() {
+            return Err(SHUTTING_DOWN.to_string());
+        }
         let (name, fs) = {
             let mut slots = self.slots.lock().await;
             let slot = slots.get_mut(id).ok_or("Unknown device")?;
-            match mount_gate(slot.mount.is_some(), slot.busy, &slot.state) {
+            match mount_gate(slot.mount.is_some(), slot.busy) {
                 Gate::AlreadyMounted => return Ok(()),
-                Gate::Busy => return Err("Device is busy".to_string()),
+                Gate::Busy => return Err(DEVICE_BUSY.to_string()),
                 Gate::Proceed => {}
             }
-            let fs = slot.fs.clone().ok_or("Device is not connected")?;
+            let Some(fs) = slot.fs.clone() else {
+                if slot.auth_stalled {
+                    slot.auth_stalled = false;
+                    slot.auth_attempts = 0;
+                    slot.retry_at = Some(Instant::now());
+                }
+                return Err("Device is not connected".to_string());
+            };
             slot.busy = true;
             (slot.name.clone(), fs)
         };
@@ -421,6 +527,13 @@ impl DeviceManager {
         if let Some(slot) = slots.get_mut(id) {
             slot.busy = false;
         }
+        let result = match result {
+            Ok(handle) if self.is_shutting_down() => {
+                self.spawn_teardown(name.clone(), handle).await;
+                Err(SHUTTING_DOWN.to_string())
+            }
+            other => other,
+        };
         let outcome = match (slots.get_mut(id), result) {
             (Some(slot), Ok(handle)) => {
                 let mount_point = handle.mount_point.clone();
@@ -433,9 +546,7 @@ impl DeviceManager {
                 Ok(())
             }
             (None, Ok(handle)) => {
-                tokio::spawn(async move {
-                    let _ = handle.unmount(true).await;
-                });
+                self.spawn_teardown(name, handle).await;
                 Err("Device was unplugged".to_string())
             }
             (Some(slot), Err(message)) => {
@@ -456,13 +567,10 @@ impl DeviceManager {
             let Some(slot) = slots.get_mut(id) else {
                 return Ok(Vec::new());
             };
-            match eject_gate(slot.mount.is_some(), slot.busy) {
+            let handle = match eject_gate(&mut slot.mount, slot.busy) {
                 EjectGate::NotMounted => return Ok(Vec::new()),
-                EjectGate::Busy => return Err("Device is busy".to_string()),
-                EjectGate::Proceed => {}
-            }
-            let Some(handle) = slot.mount.take() else {
-                return Ok(Vec::new());
+                EjectGate::Busy => return Err(DEVICE_BUSY.to_string()),
+                EjectGate::Proceed(handle) => handle,
             };
             slot.busy = true;
             let previous = std::mem::replace(&mut slot.state, DeviceState::Ejecting);
@@ -480,13 +588,7 @@ impl DeviceManager {
                 if let Some(slot) = slots.get_mut(id) {
                     slot.state = DeviceState::Ready;
                 }
-                if !done.lost.is_empty() {
-                    let _ = self.notice_tx.send(Notice::UploadsLost {
-                        name,
-                        files: done.lost.clone(),
-                        saved_to: done.rescued_to,
-                    });
-                }
+                report_lost(&self.notice_tx, name, &done);
                 Ok(done.lost)
             }
             Err((handle, reason)) => {
@@ -495,11 +597,7 @@ impl DeviceManager {
                         slot.mount = Some(handle);
                         slot.state = previous;
                     }
-                    None => {
-                        tokio::spawn(async move {
-                            let _ = handle.unmount(true).await;
-                        });
-                    }
+                    None => self.spawn_teardown(name.clone(), handle).await,
                 }
                 Err(format!(
                     "{name} is in use ({reason}). Close any files open on the phone and try again."
@@ -511,29 +609,62 @@ impl DeviceManager {
     }
 
     pub async fn shutdown(&self) {
-        let handles: Vec<MountHandle> = {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let handles: Vec<(String, MountHandle)> = {
             let mut slots = self.slots.lock().await;
-            slots.values_mut().filter_map(|s| s.mount.take()).collect()
+            slots
+                .values_mut()
+                .filter_map(|s| s.mount.take().map(|m| (s.name.clone(), m)))
+                .collect()
         };
-        for handle in handles {
-            if let Err((handle, _)) = handle.unmount(false).await {
-                let _ = handle.unmount(true).await;
-            }
+        let mut unmounts = JoinSet::new();
+        for (name, handle) in handles {
+            let notices = self.notice_tx.clone();
+            unmounts.spawn(async move {
+                let done = match handle.unmount_within(SHUTDOWN_FLUSH_DEADLINE).await {
+                    Ok(done) => Ok(done),
+                    Err((handle, _)) => handle.unmount(true).await,
+                };
+                if let Ok(done) = done {
+                    report_lost(&notices, name, &done);
+                }
+            });
+        }
+        while unmounts.join_next().await.is_some() {}
+        let mut teardowns = std::mem::take(&mut *self.teardowns.lock().await);
+        let drained = async { while teardowns.join_next().await.is_some() {} };
+        if tokio::time::timeout(SHUTDOWN_TEARDOWN_DEADLINE, drained)
+            .await
+            .is_err()
+        {
+            tracing::warn!("some unplugged volumes were still unmounting at shutdown");
         }
     }
 
-    async fn set_state(&self, key: &str, state: DeviceState, retry: Option<Duration>) {
+    async fn set_state(
+        &self,
+        key: &str,
+        generation: u64,
+        state: DeviceState,
+        retry: Option<Duration>,
+    ) {
         let mut slots = self.slots.lock().await;
-        if let Some(slot) = slots.get_mut(key) {
+        if let Some(slot) = slot_mut(&mut slots, key, generation) {
             slot.state = state;
             slot.retry_at = retry.map(|d| Instant::now() + d);
         }
         self.publish(&slots);
     }
 
-    async fn replace_state(&self, key: &str, expected: &DeviceState, state: DeviceState) {
+    async fn replace_state(
+        &self,
+        key: &str,
+        generation: u64,
+        expected: &DeviceState,
+        state: DeviceState,
+    ) {
         let mut slots = self.slots.lock().await;
-        if let Some(slot) = slots.get_mut(key)
+        if let Some(slot) = slot_mut(&mut slots, key, generation)
             && &slot.state == expected
         {
             slot.state = state;

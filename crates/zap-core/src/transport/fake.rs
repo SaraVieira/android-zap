@@ -22,6 +22,7 @@ pub struct FakeDeviceFs {
     nodes: Mutex<BTreeMap<String, Node>>,
     denied: Mutex<HashSet<String>>,
     pull_delay: Mutex<Option<Duration>>,
+    push_delay: Mutex<Option<Duration>>,
     pub list_calls: AtomicUsize,
     pub push_calls: AtomicUsize,
     pub read_range_calls: AtomicUsize,
@@ -52,6 +53,10 @@ impl FakeDeviceFs {
 
     pub fn set_pull_delay(&self, delay: Option<Duration>) {
         *self.pull_delay.lock().unwrap() = delay;
+    }
+
+    pub fn set_push_delay(&self, delay: Option<Duration>) {
+        *self.push_delay.lock().unwrap() = delay;
     }
 
     pub fn deny(&self, path: &str) {
@@ -155,6 +160,10 @@ impl DeviceFs for FakeDeviceFs {
 
     async fn push_from(&self, src: &Path, path: &str) -> FsResult<()> {
         self.push_calls.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.push_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let parent = parent_and_name(path).0;
         self.check(&parent)?;
         self.require_dir(&parent)?;
