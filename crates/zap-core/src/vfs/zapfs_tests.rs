@@ -551,3 +551,96 @@ async fn rescue_pending_copies_unsent_files() {
         b"precious"
     );
 }
+
+async fn scanned(fake: &FakeDeviceFs, path: &str) -> bool {
+    for _ in 0..100 {
+        if fake.scanned_paths().iter().any(|p| p == path) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn uploaded_file_is_media_scanned_after_flush() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    let (id, _) =
+        s.fs.create(dcim, &name("new.jpg"), sattr(None))
+            .await
+            .unwrap();
+    s.fs.write(id, 0, b"jpeg").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(s.fake.scanned_paths().is_empty());
+    assert!(s.fs.flush_all().await.is_empty());
+    assert!(scanned(&s.fake, "/sdcard/DCIM/new.jpg").await);
+}
+
+#[tokio::test]
+async fn late_copy_of_a_deleted_upload_is_media_scanned() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    let (id, _) =
+        s.fs.create(dcim, &name("gone.jpg"), sattr(None))
+            .await
+            .unwrap();
+    s.fs.write(id, 0, b"x").await.unwrap();
+    let items = s.fs.inner.writeback.all_idle();
+    s.fs.remove(dcim, &name("gone.jpg")).await.unwrap();
+    s.fake.add_file("/sdcard/DCIM/gone.jpg", b"late");
+    s.fs.push_items(items).await;
+    assert!(s.fake.file("/sdcard/DCIM/gone.jpg").is_none());
+    assert!(scanned(&s.fake, "/sdcard/DCIM/gone.jpg").await);
+}
+
+#[tokio::test]
+async fn device_rename_scans_both_paths() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    s.fs.rename(dcim, &name("a.jpg"), dcim, &name("b.jpg"))
+        .await
+        .unwrap();
+    assert!(scanned(&s.fake, "/sdcard/DCIM/a.jpg").await);
+    assert!(scanned(&s.fake, "/sdcard/DCIM/b.jpg").await);
+    s.fs.rename(ROOT_ID, &name("DCIM"), ROOT_ID, &name("Camera"))
+        .await
+        .unwrap();
+    assert!(scanned(&s.fake, "/sdcard/DCIM").await);
+    assert!(scanned(&s.fake, "/sdcard/Camera").await);
+}
+
+#[tokio::test]
+async fn device_remove_scans_the_path() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    s.fs.remove(dcim, &name("a.jpg")).await.unwrap();
+    assert!(scanned(&s.fake, "/sdcard/DCIM/a.jpg").await);
+    s.fs.remove(ROOT_ID, &name("DCIM")).await.unwrap();
+    assert!(scanned(&s.fake, "/sdcard/DCIM").await);
+}
+
+#[tokio::test]
+async fn junk_is_never_media_scanned() {
+    let s = setup();
+    let (dcim, _) = dcim_and_file(&s).await;
+    let (double, _) =
+        s.fs.create(dcim, &name("._a.jpg"), sattr(None))
+            .await
+            .unwrap();
+    s.fs.write(double, 0, b"appledouble").await.unwrap();
+    s.fs.rename(dcim, &name("._a.jpg"), dcim, &name("._b.jpg"))
+        .await
+        .unwrap();
+    s.fs.remove(dcim, &name("._b.jpg")).await.unwrap();
+    let (store, _) =
+        s.fs.create(ROOT_ID, &name(".DS_Store"), sattr(None))
+            .await
+            .unwrap();
+    s.fs.write(store, 0, b"x").await.unwrap();
+    s.fs.flush_all().await;
+    s.fs.remove(ROOT_ID, &name(".DS_Store")).await.unwrap();
+    s.fs.remove(dcim, &name("a.jpg")).await.unwrap();
+    assert!(scanned(&s.fake, "/sdcard/DCIM/a.jpg").await);
+    assert_eq!(s.fake.scanned_paths(), vec!["/sdcard/DCIM/a.jpg"]);
+}

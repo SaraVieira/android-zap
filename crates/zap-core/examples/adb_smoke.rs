@@ -1,11 +1,23 @@
 use adb_client::usb::ADBUSBDevice;
 use std::sync::Arc;
+use std::time::Duration;
 use zap_core::device::keys::resolve_adb_key;
 use zap_core::transport::adb::AdbFs;
-use zap_core::transport::{DeviceFs, EntryKind, Transfer};
+use zap_core::transport::{DeviceFs, EntryKind, FsError, Transfer};
+
+const SCAN_TEST_PATH: &str = "/sdcard/Download/AndroidZAP-scan-test.png";
+const SCAN_TEST_QUERY: &str = "content query --uri content://media/external/file --projection is_pending:is_download --where \"_data LIKE '%AndroidZAP-scan-test.png'\"";
+const PNG_1X1: [u8; 67] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let write_test = std::env::args().any(|a| a == "--write-test");
     let home = std::env::home_dir().ok_or("no home directory")?;
     let key = resolve_adb_key(
         Some(&home),
@@ -20,6 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await??;
     let fs = AdbFs::new(device);
     println!("Model: {}", fs.model().await?);
+    if write_test {
+        return media_scan_test(&fs).await;
+    }
     let entries = fs.list("/sdcard").await?;
     for e in &entries {
         println!("{:?}\t{:>12}\t{}", e.kind, e.size, e.name);
@@ -80,5 +95,36 @@ async fn verify_ranges(fs: &AdbFs) -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("Range reads (forced blocks: {forced}) all match: {all}");
     }
+    Ok(())
+}
+
+async fn media_scan_test(fs: &AdbFs) -> Result<(), Box<dyn std::error::Error>> {
+    match fs.stat(SCAN_TEST_PATH).await {
+        Ok(_) => {
+            return Err(format!("{SCAN_TEST_PATH} already exists, refusing to touch it").into());
+        }
+        Err(FsError::NotFound) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let local = std::env::temp_dir().join("zap-scan-test.png");
+    std::fs::write(&local, PNG_1X1)?;
+    fs.push_from(&local, SCAN_TEST_PATH).await?;
+    std::fs::remove_file(&local)?;
+    let paths = vec![SCAN_TEST_PATH.to_string()];
+    fs.media_scan(&paths).await?;
+    println!("Pushed and scanned {SCAN_TEST_PATH}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    println!(
+        "After upload: {}",
+        fs.shell_output(SCAN_TEST_QUERY).await?.trim()
+    );
+    fs.remove_file(SCAN_TEST_PATH).await?;
+    fs.media_scan(&paths).await?;
+    println!("Removed and scanned {SCAN_TEST_PATH}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    println!(
+        "After delete: {}",
+        fs.shell_output(SCAN_TEST_QUERY).await?.trim()
+    );
     Ok(())
 }

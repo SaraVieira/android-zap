@@ -25,6 +25,7 @@ pub struct FakeDeviceFs {
     pub list_calls: AtomicUsize,
     pub push_calls: AtomicUsize,
     pub read_range_calls: AtomicUsize,
+    pub scans: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeDeviceFs {
@@ -64,6 +65,10 @@ impl FakeDeviceFs {
             .get(path)
             .filter(|n| n.kind == EntryKind::File)
             .map(|n| n.data.clone())
+    }
+
+    pub fn scanned_paths(&self) -> Vec<String> {
+        self.scans.lock().unwrap().concat()
     }
 
     pub fn paths(&self) -> Vec<String> {
@@ -250,6 +255,11 @@ impl DeviceFs for FakeDeviceFs {
                 nodes.insert(format!("{to}{}", &old[from.len()..]), node);
             }
         }
+        Ok(())
+    }
+
+    async fn media_scan(&self, paths: &[String]) -> FsResult<()> {
+        self.scans.lock().unwrap().push(paths.to_vec());
         Ok(())
     }
 }

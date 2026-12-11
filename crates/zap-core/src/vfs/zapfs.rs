@@ -227,6 +227,7 @@ impl ZapFs {
 
     async fn push_items(&self, items: Vec<DueItem>) -> Vec<String> {
         let mut failed = Vec::new();
+        let mut changed = Vec::new();
         for item in items {
             let pushed = self.inner.fs.push_from(&item.temp, &item.path).await;
             let orphaned = match &pushed {
@@ -234,14 +235,30 @@ impl ZapFs {
                 Err(_) => self.inner.writeback.failed(&item),
             };
             if orphaned {
-                let _ = self.inner.fs.remove_file(&item.path).await;
+                if self.inner.fs.remove_file(&item.path).await.is_ok() {
+                    changed.push(item.path.clone());
+                }
             } else if let Err(e) = pushed {
                 tracing::warn!(path = %item.path, error = %e, "upload failed");
                 failed.push(item.path.clone());
+            } else {
+                changed.push(item.path.clone());
             }
             self.inner.cache.invalidate(&parent_and_name(&item.path).0);
         }
+        self.scan_later(changed);
         failed
+    }
+
+    fn scan_later(&self, mut paths: Vec<String>) {
+        paths.retain(|p| !self.junk(p));
+        if paths.is_empty() {
+            return;
+        }
+        let fs = self.inner.fs.clone();
+        tokio::spawn(async move {
+            let _ = fs.media_scan(&paths).await;
+        });
     }
 
     fn path_of(&self, id: fileid3) -> Result<String, nfsstat3> {
@@ -627,6 +644,7 @@ impl NFSFileSystem for ZapFs {
             i.writeback.discard(&path);
             if self.on_device(&path).await? {
                 i.fs.remove_file(&path).await.map_err(to_nfs)?;
+                self.scan_later(vec![path.clone()]);
             }
         } else {
             let entry = self.resolve(&path).await?;
@@ -639,6 +657,7 @@ impl NFSFileSystem for ZapFs {
                 _ => i.fs.remove_file(&path).await,
             };
             result.map_err(to_nfs)?;
+            self.scan_later(vec![path.clone()]);
             i.writeback.discard(&path);
             i.overlay.remove(&path);
         }
@@ -683,11 +702,13 @@ impl NFSFileSystem for ZapFs {
             self.cancel_pulls(&to);
             if self.on_device(&from).await? {
                 i.fs.rename(&from, &to).await.map_err(to_nfs)?;
+                self.scan_later(vec![from.clone(), to.clone()]);
             }
         } else {
             self.cancel_pulls(&from);
             self.cancel_pulls(&to);
             i.fs.rename(&from, &to).await.map_err(to_nfs)?;
+            self.scan_later(vec![from.clone(), to.clone()]);
             i.writeback.discard(&to);
         }
         i.writeback.rename(&from, &to);

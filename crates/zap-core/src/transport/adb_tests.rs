@@ -256,3 +256,86 @@ fn flags_unexpected_empty_reads() {
     assert!(!is_unexpected_empty(5, 10, 0, 100));
     assert!(!is_unexpected_empty(0, 0, 0, 100));
 }
+
+#[test]
+fn media_path_maps_the_sdcard_symlink() {
+    assert_eq!(
+        media_path("/sdcard/Download/a.png"),
+        "/storage/emulated/0/Download/a.png"
+    );
+    assert_eq!(media_path("/sdcard"), "/storage/emulated/0");
+    assert_eq!(media_path("/sdcard/"), "/storage/emulated/0/");
+    assert_eq!(media_path("/sdcardx/a.png"), "/sdcardx/a.png");
+    assert_eq!(
+        media_path("/storage/emulated/0/a.png"),
+        "/storage/emulated/0/a.png"
+    );
+}
+
+#[test]
+fn file_uri_percent_encodes_all_but_unreserved_and_slash() {
+    assert_eq!(
+        file_uri("/storage/emulated/0/Download/ZIIIIP (1).png"),
+        "file:///storage/emulated/0/Download/ZIIIIP%20%281%29.png"
+    );
+    assert_eq!(
+        file_uri("/storage/emulated/0/Música/é.mp3"),
+        "file:///storage/emulated/0/M%C3%BAsica/%C3%A9.mp3"
+    );
+    assert_eq!(
+        file_uri("/a/it's 100%#?.txt"),
+        "file:///a/it%27s%20100%25%23%3F.txt"
+    );
+    assert_eq!(file_uri("/a/Az09-._~"), "file:///a/Az09-._~");
+}
+
+fn files_in(dir: &str, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{dir}/f{i}.jpg")).collect()
+}
+
+#[test]
+fn scan_targets_keeps_files_below_the_threshold() {
+    let paths = files_in("/sdcard/DCIM", 19);
+    assert_eq!(scan_targets(&paths), paths);
+}
+
+#[test]
+fn scan_targets_scans_the_folder_at_the_threshold() {
+    let paths = files_in("/sdcard/DCIM", 20);
+    assert_eq!(scan_targets(&paths), vec!["/sdcard/DCIM".to_string()]);
+}
+
+#[test]
+fn scan_targets_coalesces_per_folder() {
+    let mut paths = vec!["/sdcard/Download/a.png".to_string()];
+    paths.extend(files_in("/sdcard/DCIM", 25));
+    paths.push("/sdcard/Download/b.png".to_string());
+    assert_eq!(
+        scan_targets(&paths),
+        vec![
+            "/sdcard/Download/a.png".to_string(),
+            "/sdcard/Download/b.png".to_string(),
+            "/sdcard/DCIM".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn scan_targets_counts_each_path_once() {
+    let mut paths = files_in("/sdcard/DCIM", 19);
+    paths.extend(files_in("/sdcard/DCIM", 19));
+    assert_eq!(scan_targets(&paths), files_in("/sdcard/DCIM", 19));
+    assert!(scan_targets(&[]).is_empty());
+}
+
+#[test]
+fn scan_command_joins_quoted_broadcasts() {
+    let targets = vec![
+        "/sdcard/Download/ZIIIIP (1).png".to_string(),
+        "/sdcard/DCIM".to_string(),
+    ];
+    assert_eq!(
+        scan_command(&targets),
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/Download/ZIIIIP%20%281%29.png'; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/DCIM'"
+    );
+}
