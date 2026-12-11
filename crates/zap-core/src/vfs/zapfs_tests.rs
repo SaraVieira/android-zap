@@ -335,7 +335,7 @@ async fn rescue_pending_copies_unsent_files() {
             .unwrap();
     s.fs.write(id, 0, b"precious").await.unwrap();
     let dest = tempfile::tempdir().unwrap();
-    assert_eq!(s.fs.rescue_pending(dest.path()).unwrap(), 1);
+    assert_eq!(s.fs.rescue_pending(dest.path()).unwrap(), (1, 0));
     assert_eq!(
         std::fs::read(dest.path().join("DCIM/new.txt")).unwrap(),
         b"precious"

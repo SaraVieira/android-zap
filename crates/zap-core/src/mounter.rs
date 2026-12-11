@@ -39,7 +39,7 @@ pub fn sanitize_volume_name(name: &str) -> String {
         result.truncate(end);
         result = result.trim().to_string();
     }
-    if result.is_empty() || result == "." || result == ".." {
+    if result.is_empty() {
         "Android".to_string()
     } else {
         result
@@ -76,14 +76,26 @@ pub fn mount_points() -> Vec<PathBuf> {
         .collect()
 }
 
+fn resolve_parent(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(parent) => parent.join(name),
+            Err(_) => path.to_path_buf(),
+        },
+        _ => path.to_path_buf(),
+    }
+}
+
 pub fn mounted_at(path: &Path) -> bool {
-    mount_points().iter().any(|mount| mount == path)
+    let wanted = resolve_parent(path);
+    mount_points().contains(&wanted)
 }
 
 pub fn mounts_under(base: &Path) -> Vec<PathBuf> {
+    let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     mount_points()
         .into_iter()
-        .filter(|mount| mount != base && mount.starts_with(base))
+        .filter(|mount| *mount != base && mount.starts_with(&base))
         .collect()
 }
 
@@ -131,7 +143,7 @@ pub struct Mounter {
 pub struct MountHandle {
     pub mount_point: PathBuf,
     pub fs: ZapFs,
-    pub rescue_dir: PathBuf,
+    pub rescue_root: PathBuf,
     server: JoinHandle<()>,
     flusher: Flusher,
 }
@@ -146,15 +158,27 @@ impl Mounter {
         Self { base, rescue_base }
     }
 
+    async fn canonical_base(&self) -> std::io::Result<PathBuf> {
+        tokio::fs::create_dir_all(&self.base).await?;
+        tokio::fs::canonicalize(&self.base).await
+    }
+
     pub async fn cleanup_stale(&self) {
-        for mount in mounts_under(&self.base) {
+        let Ok(base) = self.canonical_base().await else {
+            return;
+        };
+        for mount in mounts_under(&base) {
             force_unmount(&mount).await;
         }
-        let Ok(mut dir) = tokio::fs::read_dir(&self.base).await else {
+        let still_mounted = mounts_under(&base);
+        let Ok(mut dir) = tokio::fs::read_dir(&base).await else {
             return;
         };
         while let Ok(Some(entry)) = dir.next_entry().await {
             let path = entry.path();
+            if still_mounted.contains(&path) {
+                continue;
+            }
             if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
                 && meta.is_dir()
             {
@@ -167,9 +191,12 @@ impl Mounter {
         if !valid_volume_name(volume_name) {
             return Err(MountError::InvalidName(volume_name.to_string()));
         }
-        let mount_point = self.base.join(volume_name);
-        if mounted_at(&mount_point) {
-            force_unmount(&mount_point).await;
+        let mount_point = self.canonical_base().await?.join(volume_name);
+        if mounted_at(&mount_point) && !force_unmount(&mount_point).await {
+            return Err(MountError::MountFailed(format!(
+                "still mounted at {}",
+                mount_point.display()
+            )));
         }
         tokio::fs::create_dir_all(&mount_point).await?;
         let mut listener = match NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await {
@@ -205,15 +232,11 @@ impl Mounter {
             ));
         }
         let flusher = fs.spawn_flusher();
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let rescue_dir = self.rescue_base.join(volume_name).join(stamp.to_string());
+        let rescue_root = self.rescue_base.join(volume_name);
         Ok(MountHandle {
             mount_point,
             fs,
-            rescue_dir,
+            rescue_root,
             server: server.take(),
             flusher,
         })
@@ -250,13 +273,29 @@ impl MountHandle {
         }
         let lost = self.fs.pending_names();
         let mut rescued_to = None;
+        let mut rescue_failed = false;
         if !lost.is_empty() {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dest = self.rescue_root.join(stamp.to_string());
             let fs = self.fs.clone();
-            let dest = self.rescue_dir.clone();
-            match tokio::task::spawn_blocking(move || fs.rescue_pending(&dest)).await {
-                Ok(Ok(_)) => rescued_to = Some(self.rescue_dir.clone()),
-                Ok(Err(err)) => tracing::warn!("rescuing pending uploads failed: {err}"),
-                Err(err) => tracing::warn!("rescuing pending uploads failed: {err}"),
+            let target = dest.clone();
+            match tokio::task::spawn_blocking(move || fs.rescue_pending(&target)).await {
+                Ok(Ok((_, 0))) => rescued_to = Some(dest),
+                Ok(Ok((_, _))) => {
+                    rescue_failed = true;
+                    rescued_to = Some(dest);
+                }
+                Ok(Err(err)) => {
+                    rescue_failed = true;
+                    tracing::warn!("rescuing pending uploads failed: {err}");
+                }
+                Err(err) => {
+                    rescue_failed = true;
+                    tracing::warn!("rescuing pending uploads failed: {err}");
+                }
             }
         }
         self.server.abort();
@@ -267,8 +306,12 @@ impl MountHandle {
             );
         } else {
             let _ = tokio::fs::remove_dir(&self.mount_point).await;
-            let fs = self.fs.clone();
-            let _ = tokio::task::spawn_blocking(move || fs.clear_cache()).await;
+            if rescue_failed {
+                tracing::warn!("keeping the cache because the rescue copy was incomplete");
+            } else {
+                let fs = self.fs.clone();
+                let _ = tokio::task::spawn_blocking(move || fs.clear_cache()).await;
+            }
         }
         Ok(Unmounted { lost, rescued_to })
     }

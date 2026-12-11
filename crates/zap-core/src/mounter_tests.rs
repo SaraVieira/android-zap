@@ -47,3 +47,20 @@ fn plain_folder_is_not_a_mount_point() {
 fn mounts_under_excludes_the_base_itself() {
     assert!(!mounts_under(Path::new("/")).contains(&PathBuf::from("/")));
 }
+
+#[test]
+fn mounted_at_resolves_a_symlinked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(!mounted_at(&link.join("vol")));
+    let root_link = dir.path().join("rootlink");
+    std::os::unix::fs::symlink("/", &root_link).unwrap();
+    assert_eq!(
+        mounted_at(&root_link.join("dev")),
+        mounted_at(Path::new("/dev"))
+    );
+    assert!(mounted_at(Path::new("/dev")));
+}

@@ -22,6 +22,7 @@ impl Drop for UnmountGuard {
 #[ignore = "mounts a real NFS volume; run with `pnpm test:mount`"]
 async fn finder_style_operations_through_a_real_mount() {
     let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = std::fs::canonicalize(tmp.path()).unwrap();
     let fake = Arc::new(FakeDeviceFs::new("/sdcard"));
     fake.add_dir("/sdcard/DCIM");
     fake.add_file("/sdcard/DCIM/a.jpg", b"jpegdata");
@@ -30,15 +31,16 @@ async fn finder_style_operations_through_a_real_mount() {
 
     let options = ZapFsOptions {
         root: "/sdcard".into(),
-        cache_dir: tmp.path().join("cache"),
+        cache_dir: tmp_path.join("cache"),
         writeback_delay: Duration::from_millis(100),
         listing_ttl: Duration::from_secs(1),
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
-    let mounter = Mounter::new(tmp.path().join("mnt"), tmp.path().join("rescue"));
+    let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
     let handle = mounter.mount("Zap Test", fs).await.unwrap();
     let mp = handle.mount_point.clone();
     let _guard = UnmountGuard(mp.clone());
+    assert!(mounted_at(&handle.mount_point));
 
     let mount_point = tokio::task::spawn_blocking(move || {
         assert_eq!(std::fs::read(mp.join("DCIM/a.jpg")).unwrap(), b"jpegdata");
@@ -85,19 +87,21 @@ async fn finder_style_operations_through_a_real_mount() {
 #[ignore = "mounts a real NFS volume; run with `pnpm test:mount`"]
 async fn unplug_rescues_pending_uploads() {
     let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = std::fs::canonicalize(tmp.path()).unwrap();
     let fake = Arc::new(FakeDeviceFs::new("/sdcard"));
     fake.add_dir("/sdcard/DCIM");
     let options = ZapFsOptions {
         root: "/sdcard".into(),
-        cache_dir: tmp.path().join("cache"),
+        cache_dir: tmp_path.join("cache"),
         writeback_delay: Duration::from_secs(60),
         listing_ttl: Duration::from_secs(1),
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
-    let mounter = Mounter::new(tmp.path().join("mnt"), tmp.path().join("rescue"));
+    let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
     let handle = mounter.mount("Zap Rescue", fs).await.unwrap();
     let mp = handle.mount_point.clone();
     let _guard = UnmountGuard(mp.clone());
+    assert!(mounted_at(&handle.mount_point));
 
     let writer = mp.clone();
     tokio::task::spawn_blocking(move || {
