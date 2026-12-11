@@ -62,7 +62,11 @@ impl FakeDeviceFs {
     }
 
     fn check(&self, path: &str) -> FsResult<()> {
-        if self.denied.lock().unwrap().contains(path) {
+        let denied = self.denied.lock().unwrap();
+        if denied
+            .iter()
+            .any(|d| path == d || path.starts_with(&format!("{d}/")))
+        {
             Err(FsError::PermissionDenied)
         } else {
             Ok(())
@@ -73,6 +77,14 @@ impl FakeDeviceFs {
         match self.nodes.lock().unwrap().get(path) {
             Some(n) if n.kind == EntryKind::Dir => Ok(()),
             Some(_) => Err(FsError::Other("not a directory".into())),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    fn file_data(&self, path: &str) -> FsResult<Vec<u8>> {
+        match self.nodes.lock().unwrap().get(path) {
+            Some(n) if n.kind == EntryKind::Dir => Err(FsError::Other("is a directory".into())),
+            Some(n) => Ok(n.data.clone()),
             None => Err(FsError::NotFound),
         }
     }
@@ -111,7 +123,7 @@ impl DeviceFs for FakeDeviceFs {
 
     async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
         self.check(path)?;
-        let data = self.file(path).ok_or(FsError::NotFound)?;
+        let data = self.file_data(path)?;
         let start = (offset as usize).min(data.len());
         let end = (start + len as usize).min(data.len());
         Ok(data[start..end].to_vec())
@@ -119,7 +131,7 @@ impl DeviceFs for FakeDeviceFs {
 
     async fn pull_to(&self, path: &str, dest: &Path, progress: Arc<AtomicU64>) -> FsResult<()> {
         self.check(path)?;
-        let data = self.file(path).ok_or(FsError::NotFound)?;
+        let data = self.file_data(path)?;
         let mut out = ProgressWriter::new(std::fs::File::create(dest)?, progress);
         for chunk in data.chunks(64 * 1024) {
             out.write_all(chunk)?;
@@ -132,6 +144,15 @@ impl DeviceFs for FakeDeviceFs {
         let parent = parent_and_name(path).0;
         self.check(&parent)?;
         self.require_dir(&parent)?;
+        if self
+            .nodes
+            .lock()
+            .unwrap()
+            .get(path)
+            .is_some_and(|n| n.kind == EntryKind::Dir)
+        {
+            return Err(FsError::Other("is a directory".into()));
+        }
         let data = std::fs::read(src)?;
         self.add_file(path, &data);
         Ok(())
@@ -174,12 +195,35 @@ impl DeviceFs for FakeDeviceFs {
     }
 
     async fn rename(&self, from: &str, to: &str) -> FsResult<()> {
+        let to_parent = parent_and_name(to).0;
         self.check(from)?;
-        self.check(to)?;
+        self.check(&to_parent)?;
         let prefix = format!("{from}/");
-        let mut nodes = self.nodes.lock().unwrap();
-        if !nodes.contains_key(from) {
+        if to.starts_with(&prefix) {
+            return Err(FsError::Other("invalid argument".into()));
+        }
+        if !self.nodes.lock().unwrap().contains_key(from) {
             return Err(FsError::NotFound);
+        }
+        if from == to {
+            return Ok(());
+        }
+        self.require_dir(&to_parent)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        let from_is_dir = nodes[from].kind == EntryKind::Dir;
+        if let Some(target) = nodes.get(to) {
+            let to_is_dir = target.kind == EntryKind::Dir;
+            match (from_is_dir, to_is_dir) {
+                (false, true) => return Err(FsError::Other("is a directory".into())),
+                (true, false) => return Err(FsError::Other("not a directory".into())),
+                (true, true) => {
+                    let to_prefix = format!("{to}/");
+                    if nodes.keys().any(|k| k.starts_with(&to_prefix)) {
+                        return Err(FsError::NotEmpty);
+                    }
+                }
+                (false, false) => {}
+            }
         }
         let moved: Vec<String> = nodes
             .keys()
