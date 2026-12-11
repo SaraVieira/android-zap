@@ -1,7 +1,9 @@
 mod commands;
 mod tray;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 use zap_core::device::{DeviceManager, ManagerPaths, Notice};
@@ -10,10 +12,42 @@ pub struct AppState {
     pub manager: DeviceManager,
 }
 
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn begin_shutdown(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::SeqCst)
+}
+
+pub fn quit(app: &AppHandle) {
+    if !begin_shutdown(&SHUTTING_DOWN) {
+        return;
+    }
+    let manager = app.state::<AppState>().manager.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if tokio::time::timeout(Duration::from_secs(10), manager.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown timed out, exiting anyway");
+        }
+        app.exit(0);
+    });
+}
+
 pub fn open_in_finder(path: &Path) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg(path)
-        .spawn();
+    let path: PathBuf = path.to_path_buf();
+    tauri::async_runtime::spawn(async move {
+        match tokio::process::Command::new("/usr/bin/open")
+            .arg(&path)
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!("open {} exited with {status}", path.display()),
+            Err(e) => tracing::warn!("failed to run open {}: {e}", path.display()),
+        }
+    });
 }
 
 pub fn show_window(app: &AppHandle, tab: &str) {
@@ -60,11 +94,11 @@ fn handle_notice(app: &AppHandle, manager: &DeviceManager, notice: Notice) {
 }
 
 pub fn run() {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
-        .init();
+        .try_init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -120,6 +154,27 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Android ZAP");
+        .build(tauri::generate_context!())
+        .expect("error while building Android ZAP")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested {
+                api, code: None, ..
+            } = event
+            {
+                api.prevent_exit();
+                quit(app);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_shutdown_request_proceeds() {
+        let flag = AtomicBool::new(false);
+        assert!(begin_shutdown(&flag));
+        assert!(!begin_shutdown(&flag));
+    }
 }
