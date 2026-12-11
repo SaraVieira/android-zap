@@ -56,7 +56,7 @@ pub(crate) enum RangeMode {
 pub(crate) fn pick_range_mode(iflag: bool, offset: u64, len: u32) -> RangeMode {
     if iflag {
         RangeMode::Iflag
-    } else if offset % BLOCK == 0 && u64::from(len) % BLOCK == 0 {
+    } else if offset.is_multiple_of(BLOCK) && u64::from(len).is_multiple_of(BLOCK) {
         RangeMode::Blocks
     } else {
         RangeMode::Tail
