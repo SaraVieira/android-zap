@@ -1,4 +1,5 @@
 use crate::AppState;
+use std::sync::Mutex;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -7,6 +8,8 @@ use tauri_plugin_notification::NotificationExt;
 use zap_core::device::{DeviceState, DeviceStatus};
 
 const TRAY_ID: &str = "main";
+
+static LAST_LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq)]
 pub enum Line {
@@ -103,12 +106,32 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn menu_changed(last: &[Line], next: &[Line]) -> bool {
+    last != next
+}
+
 pub fn refresh(app: &AppHandle, devices: &[DeviceStatus]) {
-    if let (Some(tray), Ok(menu)) = (
-        app.tray_by_id(TRAY_ID),
-        build_menu(app, &menu_model(devices)),
+    let lines = menu_model(devices);
+    if !menu_changed(
+        &LAST_LINES.lock().unwrap_or_else(|e| e.into_inner()),
+        &lines,
     ) {
-        let _ = tray.set_menu(Some(menu));
+        return;
+    }
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        tracing::warn!("tray icon not found, cannot refresh menu");
+        return;
+    };
+    let menu = match build_menu(app, &lines) {
+        Ok(menu) => menu,
+        Err(e) => {
+            tracing::warn!("failed to build tray menu: {e}");
+            return;
+        }
+    };
+    match tray.set_menu(Some(menu)) {
+        Ok(()) => *LAST_LINES.lock().unwrap_or_else(|e| e.into_inner()) = lines,
+        Err(e) => tracing::warn!("failed to set tray menu: {e}"),
     }
 }
 
@@ -139,18 +162,14 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
         "mount" => {
             tauri::async_runtime::spawn(async move {
-                let _ = manager.mount(&arg).await;
+                if let Err(e) = manager.mount(&arg).await {
+                    tracing::warn!("mount {arg} failed: {e}");
+                }
             });
         }
         "setup" => crate::show_window(app, "setup"),
         "settings" => crate::show_window(app, "general"),
-        "quit" => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                manager.shutdown().await;
-                app.exit(0);
-            });
-        }
+        "quit" => crate::quit(app),
         _ => {}
     }
 }

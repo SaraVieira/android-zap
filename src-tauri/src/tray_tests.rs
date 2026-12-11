@@ -94,3 +94,12 @@ fn needs_debugging_links_to_setup_and_waiting_states_are_disabled() {
         }
     );
 }
+
+#[test]
+fn identical_menu_is_not_rebuilt() {
+    let a = menu_model(&[]);
+    let b = menu_model(&[]);
+    assert!(!menu_changed(&a, &b));
+    let c = menu_model(&[device("1", "Pixel", DeviceState::Ready)]);
+    assert!(menu_changed(&a, &c));
+}
