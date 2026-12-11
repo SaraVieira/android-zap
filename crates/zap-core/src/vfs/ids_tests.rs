@@ -45,3 +45,36 @@ fn forget_drops_mapping() {
     assert!(m.path(a).is_none());
     assert_ne!(m.id_for("/sdcard/a"), a);
 }
+
+#[test]
+fn forget_drops_descendants_only() {
+    let m = IdMap::new("/sdcard");
+    let d = m.id_for("/sdcard/D");
+    let child = m.id_for("/sdcard/D/a");
+    let sibling = m.id_for("/sdcard/D2");
+    m.forget("/sdcard/D");
+    assert!(m.path(d).is_none());
+    assert!(m.path(child).is_none());
+    assert_eq!(m.path(sibling).as_deref(), Some("/sdcard/D2"));
+}
+
+#[test]
+fn rename_over_existing_drops_target_subtree() {
+    let m = IdMap::new("/sdcard");
+    let old = m.id_for("/a/T/x");
+    let new = m.id_for("/a/F/x");
+    m.rename("/a/F", "/a/T");
+    assert!(m.path(old).is_none());
+    assert_eq!(m.path(new).as_deref(), Some("/a/T/x"));
+    assert_eq!(m.id_for("/a/T/x"), new);
+}
+
+#[test]
+fn rename_to_same_path_keeps_ids() {
+    let m = IdMap::new("/sdcard");
+    let dir = m.id_for("/sdcard/D");
+    let file = m.id_for("/sdcard/D/a");
+    m.rename("/sdcard/D", "/sdcard/D");
+    assert_eq!(m.path(dir).as_deref(), Some("/sdcard/D"));
+    assert_eq!(m.path(file).as_deref(), Some("/sdcard/D/a"));
+}
