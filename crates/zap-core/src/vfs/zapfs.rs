@@ -8,10 +8,10 @@ use crate::transport::{DeviceFs, Entry, EntryKind, FsError, Transfer, join, pare
 use async_trait::async_trait;
 use nfsserve::nfs::{fattr3, fileid3, filename3, nfspath3, nfsstat3, sattr3, set_size3};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -21,28 +21,179 @@ const AHEAD_WINDOW: u64 = 16 << 20;
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(20);
 const PULL_WAIT: Duration = Duration::from_secs(2);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const SCAN_DIR_MIN: usize = 20;
+const SCAN_DIR_RATIO: usize = 10;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScanDebounce {
+    pub quiet: Duration,
+    pub max_wait: Duration,
+}
+
+impl Default for ScanDebounce {
+    fn default() -> Self {
+        Self {
+            quiet: Duration::from_millis(750),
+            max_wait: Duration::from_secs(5),
+        }
+    }
+}
 
 pub struct ZapFsOptions {
     pub root: String,
     pub cache_dir: PathBuf,
     pub writeback_delay: Duration,
     pub listing_ttl: Duration,
+    pub scan_debounce: ScanDebounce,
 }
 
 pub struct Flusher {
     stop: Arc<Notify>,
     task: JoinHandle<()>,
+    scanner: Arc<Scanner>,
 }
 
 impl Flusher {
-    pub async fn stop(self) {
+    pub async fn stop(&mut self) {
         self.stop.notify_one();
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
+        self.scanner.finish().await;
     }
 
-    pub fn abort(self) {
+    pub fn abort(&self) {
         self.task.abort();
+        self.scanner.abort();
     }
+}
+
+struct Scanner {
+    queue: Mutex<Option<HashSet<String>>>,
+    started: AtomicBool,
+    task: Mutex<Option<JoinHandle<()>>>,
+    wake: Notify,
+    stop: Notify,
+}
+
+impl Scanner {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(Some(HashSet::new())),
+            started: AtomicBool::new(false),
+            task: Mutex::new(None),
+            wake: Notify::new(),
+            stop: Notify::new(),
+        }
+    }
+
+    fn sorted(paths: HashSet<String>) -> Vec<String> {
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort();
+        paths
+    }
+
+    fn drain(&self) -> Option<Vec<String>> {
+        let mut queue = self.queue.lock().unwrap();
+        queue.as_mut().map(|set| Self::sorted(std::mem::take(set)))
+    }
+
+    fn close(&self) -> Vec<String> {
+        let paths = self.queue.lock().unwrap().take().unwrap_or_default();
+        Self::sorted(paths)
+    }
+
+    async fn finish(&self) {
+        let task = self.task.lock().unwrap().take();
+        if let Some(task) = task {
+            self.stop.notify_one();
+            let _ = task.await;
+        }
+        self.close();
+    }
+
+    fn abort(&self) {
+        self.close();
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
+pub(crate) fn scan_targets(
+    paths: &[String],
+    root: &str,
+    dir_len: impl Fn(&str) -> Option<usize>,
+) -> Vec<String> {
+    let root = root.trim_end_matches('/');
+    let mut seen = HashSet::new();
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for path in paths {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        let parent = parent_and_name(path).0;
+        match groups.iter_mut().find(|(dir, _)| *dir == parent) {
+            Some((_, members)) => members.push(path.clone()),
+            None => groups.push((parent, vec![path.clone()])),
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(dir, members)| {
+            let whole_dir = members.len() >= SCAN_DIR_MIN
+                && dir.trim_end_matches('/') != root
+                && dir_len(&dir).is_some_and(|len| len <= SCAN_DIR_RATIO * members.len());
+            if whole_dir { vec![dir] } else { members }
+        })
+        .collect()
+}
+
+async fn scan_round(inner: &Weak<Inner>, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(inner) = inner.upgrade() else {
+        return;
+    };
+    let targets = scan_targets(&paths, &inner.root, |dir| {
+        inner.cache.get(dir).map(|entries| entries.len())
+    });
+    let fs = inner.fs.clone();
+    drop(inner);
+    match tokio::time::timeout(SCAN_TIMEOUT, fs.media_scan(&targets)).await {
+        Err(_) => tracing::warn!(targets = targets.len(), "media scan timed out"),
+        Ok(Err(e)) => tracing::warn!(error = %e, targets = targets.len(), "media scan failed"),
+        Ok(Ok(())) => {}
+    }
+}
+
+async fn scan_worker(scanner: Arc<Scanner>, inner: Weak<Inner>, debounce: ScanDebounce) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = scanner.stop.notified() => break,
+            _ = scanner.wake.notified() => {}
+        }
+        let first = tokio::time::Instant::now();
+        let stopping = loop {
+            let deadline =
+                (tokio::time::Instant::now() + debounce.quiet).min(first + debounce.max_wait);
+            tokio::select! {
+                biased;
+                _ = scanner.stop.notified() => break true,
+                _ = tokio::time::sleep_until(deadline) => break false,
+                _ = scanner.wake.notified() => {}
+            }
+        };
+        if stopping {
+            break;
+        }
+        let Some(paths) = scanner.drain() else {
+            return;
+        };
+        scan_round(&inner, paths).await;
+    }
+    scan_round(&inner, scanner.close()).await;
 }
 
 #[derive(Clone)]
@@ -70,6 +221,8 @@ struct Inner {
     owner: Owner,
     pulls: Mutex<HashMap<String, Arc<PullJob>>>,
     ns: tokio::sync::Mutex<()>,
+    scanner: Arc<Scanner>,
+    scan_debounce: ScanDebounce,
 }
 
 impl Inner {
@@ -139,6 +292,8 @@ impl ZapFs {
             cache_dir: opts.cache_dir,
             pulls: Mutex::new(HashMap::new()),
             ns: tokio::sync::Mutex::new(()),
+            scanner: Arc::new(Scanner::new()),
+            scan_debounce: opts.scan_debounce,
             fs,
         };
         Ok(Self {
@@ -199,7 +354,11 @@ impl ZapFs {
                 }
             }
         });
-        Flusher { stop, task }
+        Flusher {
+            stop,
+            task,
+            scanner: self.inner.scanner.clone(),
+        }
     }
 
     pub async fn flush_all(&self) -> Vec<String> {
@@ -227,6 +386,7 @@ impl ZapFs {
 
     async fn push_items(&self, items: Vec<DueItem>) -> Vec<String> {
         let mut failed = Vec::new();
+        let mut changed = Vec::new();
         for item in items {
             let pushed = self.inner.fs.push_from(&item.temp, &item.path).await;
             let orphaned = match &pushed {
@@ -234,14 +394,43 @@ impl ZapFs {
                 Err(_) => self.inner.writeback.failed(&item),
             };
             if orphaned {
-                let _ = self.inner.fs.remove_file(&item.path).await;
+                if self.inner.fs.remove_file(&item.path).await.is_ok() {
+                    changed.push(item.path.clone());
+                }
             } else if let Err(e) = pushed {
                 tracing::warn!(path = %item.path, error = %e, "upload failed");
                 failed.push(item.path.clone());
+            } else {
+                changed.push(item.path.clone());
             }
             self.inner.cache.invalidate(&parent_and_name(&item.path).0);
         }
+        self.scan_later(changed);
         failed
+    }
+
+    fn scan_later(&self, mut paths: Vec<String>) {
+        paths.retain(|p| !self.junk(p));
+        if paths.is_empty() {
+            return;
+        }
+        let scanner = &self.inner.scanner;
+        {
+            let mut queue = scanner.queue.lock().unwrap();
+            let Some(set) = queue.as_mut() else {
+                return;
+            };
+            set.extend(paths);
+            if !scanner.started.swap(true, Ordering::SeqCst) {
+                let worker = scan_worker(
+                    scanner.clone(),
+                    Arc::downgrade(&self.inner),
+                    self.inner.scan_debounce,
+                );
+                *scanner.task.lock().unwrap() = Some(tokio::spawn(worker));
+            }
+        }
+        scanner.wake.notify_one();
     }
 
     fn path_of(&self, id: fileid3) -> Result<String, nfsstat3> {
@@ -627,6 +816,7 @@ impl NFSFileSystem for ZapFs {
             i.writeback.discard(&path);
             if self.on_device(&path).await? {
                 i.fs.remove_file(&path).await.map_err(to_nfs)?;
+                self.scan_later(vec![path.clone()]);
             }
         } else {
             let entry = self.resolve(&path).await?;
@@ -639,6 +829,7 @@ impl NFSFileSystem for ZapFs {
                 _ => i.fs.remove_file(&path).await,
             };
             result.map_err(to_nfs)?;
+            self.scan_later(vec![path.clone()]);
             i.writeback.discard(&path);
             i.overlay.remove(&path);
         }
@@ -683,11 +874,13 @@ impl NFSFileSystem for ZapFs {
             self.cancel_pulls(&to);
             if self.on_device(&from).await? {
                 i.fs.rename(&from, &to).await.map_err(to_nfs)?;
+                self.scan_later(vec![from.clone(), to.clone()]);
             }
         } else {
             self.cancel_pulls(&from);
             self.cancel_pulls(&to);
             i.fs.rename(&from, &to).await.map_err(to_nfs)?;
+            self.scan_later(vec![from.clone(), to.clone()]);
             i.writeback.discard(&to);
         }
         i.writeback.rename(&from, &to);

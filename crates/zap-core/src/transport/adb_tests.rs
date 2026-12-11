@@ -256,3 +256,67 @@ fn flags_unexpected_empty_reads() {
     assert!(!is_unexpected_empty(5, 10, 0, 100));
     assert!(!is_unexpected_empty(0, 0, 0, 100));
 }
+
+#[test]
+fn media_path_maps_the_sdcard_symlink() {
+    assert_eq!(
+        media_path("/sdcard/Download/a.png"),
+        "/storage/emulated/0/Download/a.png"
+    );
+    assert_eq!(media_path("/sdcard"), "/storage/emulated/0");
+    assert_eq!(media_path("/sdcard/"), "/storage/emulated/0/");
+    assert_eq!(media_path("/sdcardx/a.png"), "/sdcardx/a.png");
+    assert_eq!(
+        media_path("/storage/emulated/0/a.png"),
+        "/storage/emulated/0/a.png"
+    );
+}
+
+#[test]
+fn file_uri_percent_encodes_all_but_unreserved_and_slash() {
+    assert_eq!(
+        file_uri("/storage/emulated/0/Download/ZIIIIP (1).png"),
+        "file:///storage/emulated/0/Download/ZIIIIP%20%281%29.png"
+    );
+    assert_eq!(
+        file_uri("/storage/emulated/0/Música/é.mp3"),
+        "file:///storage/emulated/0/M%C3%BAsica/%C3%A9.mp3"
+    );
+    assert_eq!(
+        file_uri("/a/it's 100%#?.txt"),
+        "file:///a/it%27s%20100%25%23%3F.txt"
+    );
+    assert_eq!(file_uri("/a/Az09-._~"), "file:///a/Az09-._~");
+}
+
+#[test]
+fn scan_command_joins_quoted_broadcasts() {
+    let targets = vec![
+        "/sdcard/Download/ZIIIIP (1).png".to_string(),
+        "/sdcard/DCIM".to_string(),
+    ];
+    assert_eq!(
+        scan_command(&targets),
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/Download/ZIIIIP%20%281%29.png'; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/DCIM'"
+    );
+}
+
+#[test]
+fn scan_command_keeps_hostile_names_inert() {
+    let targets = vec![
+        "/sdcard/a\nb.png".to_string(),
+        "/sdcard/$(reboot)`x`.png".to_string(),
+        "/sdcard/back\\slash.png".to_string(),
+        "/sdcard/it's.png".to_string(),
+    ];
+    let command = scan_command(&targets);
+    assert_eq!(
+        command,
+        "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/a%0Ab.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/%24%28reboot%29%60x%60.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/back%5Cslash.png'; \
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storage/emulated/0/it%27s.png'"
+    );
+    assert!(!command.contains(['\n', '$', '\\', '`', '(', ')']));
+    assert_eq!(command.matches('\'').count(), 2 * targets.len());
+}

@@ -3,6 +3,7 @@ use super::{DeviceFs, Entry, FsError, FsResult, ProgressWriter, Transfer};
 use adb_client::usb::ADBUSBDevice;
 use adb_client::{ADBDeviceExt, RustADBError};
 use async_trait::async_trait;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -17,6 +18,9 @@ const IFLAG_YES: u8 = 1;
 const IFLAG_NO: u8 = 2;
 const BLOCK: u64 = 65536;
 const TEMP_SUFFIX: &str = ".zap-part";
+const SDCARD: &str = "/sdcard";
+const MEDIA_ROOT: &str = "/storage/emulated/0";
+const SCAN_ACTION: &str = "android.intent.action.MEDIA_SCANNER_SCAN_FILE";
 
 pub(crate) fn with_status(command: &str) -> String {
     format!("({command}) 2>&1; printf '\\n__ZAP_RC=%d\\n' $?")
@@ -135,6 +139,38 @@ pub(crate) fn list_command(path: &str) -> String {
     )
 }
 
+pub(crate) fn media_path(path: &str) -> String {
+    match path.strip_prefix(SDCARD) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{MEDIA_ROOT}{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+pub(crate) fn file_uri(path: &str) -> String {
+    let mut uri = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(b as char);
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
+}
+
+pub(crate) fn scan_command(targets: &[String]) -> String {
+    targets
+        .iter()
+        .map(|t| {
+            format!(
+                "am broadcast -a {SCAN_ACTION} -d {}",
+                shell_quote(&file_uri(&media_path(t)))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(crate) fn map_adb(e: RustADBError) -> FsError {
     match e {
         RustADBError::ADBRequestFailed(message) => classify_stderr(&message),
@@ -225,6 +261,12 @@ impl AdbFs {
     #[doc(hidden)]
     pub fn force_block_reads(&self) {
         self.iflag.store(IFLAG_NO, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub async fn shell_output(&self, command: &str) -> FsResult<String> {
+        let out = self.run(command).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     pub async fn model(&self) -> FsResult<String> {
@@ -333,6 +375,16 @@ impl DeviceFs for AdbFs {
         let (body, code) = self.run_raw(&rename_script(from, to)).await?;
         if code != 0 {
             return Err(rename_error(code, &String::from_utf8_lossy(&body)));
+        }
+        Ok(())
+    }
+
+    async fn media_scan(&self, paths: &[String]) -> FsResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.run(&scan_command(paths)).await {
+            tracing::warn!(error = %e, targets = paths.len(), "media scan failed");
         }
         Ok(())
     }

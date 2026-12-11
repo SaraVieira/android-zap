@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::mounter::{MountHandle, Mounter, Unmounted, sanitize_volume_name};
 use crate::transport::DeviceFs;
 use crate::transport::adb::AdbFs;
-use crate::vfs::{ZapFs, ZapFsOptions};
+use crate::vfs::{ScanDebounce, ZapFs, ZapFsOptions};
 use adb_client::RustADBError;
 use adb_client::usb::{ADBUSBDevice, USBTransport};
 use serde::Serialize;
@@ -514,6 +514,7 @@ impl DeviceManager {
             cache_dir: self.paths.cache_dir.join(&name),
             writeback_delay: Duration::from_secs(1),
             listing_ttl: Duration::from_secs(5),
+            scan_debounce: ScanDebounce::default(),
         };
         let result = match ZapFs::new(device_fs, options) {
             Ok(zap) => self
