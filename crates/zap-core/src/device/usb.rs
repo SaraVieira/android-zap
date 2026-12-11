@@ -40,11 +40,9 @@ pub fn device_key(bus: u8, address: u8) -> String {
     format!("usb-{bus:03}-{address:03}")
 }
 
-pub fn scan(context: &Context, known: &HashSet<String>) -> Vec<UsbCandidate> {
-    let Ok(devices) = context.devices() else {
-        return Vec::new();
-    };
-    devices
+pub fn scan(context: &Context, known: &HashSet<String>) -> Option<Vec<UsbCandidate>> {
+    let devices = context.devices().ok()?;
+    let candidates = devices
         .iter()
         .filter_map(|device| {
             let descriptor = device.device_descriptor().ok()?;
@@ -76,7 +74,8 @@ pub fn scan(context: &Context, known: &HashSet<String>) -> Vec<UsbCandidate> {
                 device,
             })
         })
-        .collect()
+        .collect();
+    Some(candidates)
 }
 
 #[cfg(test)]

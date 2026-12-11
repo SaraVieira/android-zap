@@ -30,3 +30,11 @@ fn partial_file_fills_defaults() {
     assert!(!config.auto_mount);
     assert!(config.open_finder_on_mount);
 }
+
+#[test]
+fn invalid_json_gives_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(Config::load(&path), Config::default());
+}

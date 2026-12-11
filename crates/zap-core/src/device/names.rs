@@ -5,7 +5,7 @@ pub fn unique_name(base: &str, taken: &[String]) -> String {
     (2..)
         .map(|n| format!("{base} ({n})"))
         .find(|candidate| !taken.contains(candidate))
-        .unwrap_or_else(|| base.to_string())
+        .expect("unbounded range")
 }
 
 #[cfg(test)]
