@@ -24,8 +24,8 @@ describe("DeviceList", () => {
       />,
     );
     expect(screen.getByText("Mounted")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    fireEvent.click(screen.getByRole("button", { name: "Eject" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Pixel 8" }));
+    fireEvent.click(screen.getByRole("button", { name: "Eject Pixel 8" }));
     expect(onOpen).toHaveBeenCalledWith("a");
     expect(onEject).toHaveBeenCalledWith("a");
   });

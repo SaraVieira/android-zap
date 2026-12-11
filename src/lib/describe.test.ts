@@ -28,4 +28,18 @@ describe("describeState", () => {
       tone: "error",
     });
   });
+
+  it("describes the remaining states", () => {
+    expect(describeState({ kind: "connecting" })).toEqual({ label: "Connecting…", tone: "busy" });
+    expect(describeState({ kind: "needsDebugging" })).toEqual({
+      label: "Needs USB debugging",
+      tone: "warn",
+    });
+    expect(describeState({ kind: "busy" })).toEqual({
+      label: "Quit adb / Android Studio, then reconnect",
+      tone: "error",
+    });
+    expect(describeState({ kind: "ready" })).toEqual({ label: "Connected", tone: "idle" });
+    expect(describeState({ kind: "ejecting" })).toEqual({ label: "Ejecting…", tone: "busy" });
+  });
 });

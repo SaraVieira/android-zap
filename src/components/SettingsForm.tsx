@@ -29,9 +29,10 @@ function Toggle({ label, hint, checked, onChange }: ToggleProps) {
 interface Props {
   config: Config;
   onChange: (config: Config) => void;
+  onError: (message: string) => void;
 }
 
-export function SettingsForm({ config, onChange }: Props) {
+export function SettingsForm({ config, onChange, onError }: Props) {
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
 
   useEffect(() => {
@@ -41,8 +42,16 @@ export function SettingsForm({ config, onChange }: Props) {
   }, []);
 
   const toggleLaunchAtLogin = async (next: boolean) => {
-    await (next ? enable() : disable());
-    setLaunchAtLogin(await isEnabled());
+    try {
+      await (next ? enable() : disable());
+    } catch (e) {
+      onError(String(e));
+    }
+    try {
+      setLaunchAtLogin(await isEnabled());
+    } catch {
+      setLaunchAtLogin(false);
+    }
   };
 
   return (

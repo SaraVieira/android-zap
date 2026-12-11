@@ -4,7 +4,7 @@ import { Button } from "./Button";
 
 const toneDot: Record<Tone, string> = {
   ok: "bg-emerald-500",
-  busy: "bg-sky-500 animate-pulse",
+  busy: "bg-sky-500 motion-safe:animate-pulse",
   warn: "bg-amber-500",
   error: "bg-rose-500",
   idle: "bg-zinc-400",
@@ -34,12 +34,18 @@ export function DeviceList({ devices, onOpen, onEject, onSetup }: Props) {
             <span aria-hidden className={`h-2.5 w-2.5 shrink-0 rounded-full ${toneDot[tone]}`} />
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium">{device.name}</p>
-              <p className="truncate text-xs text-zinc-500">{label}</p>
+              <p className="truncate text-xs text-zinc-500" title={label}>
+                {label}
+              </p>
             </div>
             {device.state.kind === "mounted" && (
               <>
-                <Button onClick={() => onOpen(device.id)}>Open</Button>
-                <Button onClick={() => onEject(device.id)}>Eject</Button>
+                <Button aria-label={`Open ${device.name}`} onClick={() => onOpen(device.id)}>
+                  Open
+                </Button>
+                <Button aria-label={`Eject ${device.name}`} onClick={() => onEject(device.id)}>
+                  Eject
+                </Button>
               </>
             )}
             {device.state.kind === "needsDebugging" && (

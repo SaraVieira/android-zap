@@ -27,27 +27,46 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    getDevices()
-      .then(setDevices)
-      .catch((e) => setError(String(e)));
-    getConfig()
-      .then(setLocalConfig)
-      .catch((e) => setError(String(e)));
-    const unlisteners = [onDevicesChanged(setDevices), onShowTab(setTab)];
-    return () => unlisteners.forEach((p) => void p.then((off) => off()));
+    let alive = true;
+    const listeners = [
+      onDevicesChanged((next) => alive && setDevices(next)),
+      onShowTab((next) => alive && setTab(next)),
+    ];
+    Promise.all(listeners)
+      .then(() => {
+        if (!alive) return;
+        getDevices()
+          .then((next) => alive && setDevices(next))
+          .catch((e) => alive && setError(String(e)));
+        getConfig()
+          .then((next) => alive && setLocalConfig(next))
+          .catch((e) => alive && setError(String(e)));
+      })
+      .catch((e) => alive && setError(String(e)));
+    return () => {
+      alive = false;
+      listeners.forEach((p) => void p.then((off) => off()).catch(() => {}));
+    };
   }, []);
 
   const saveConfig = useCallback((next: Config) => {
-    setConfig(next)
-      .then(() => setLocalConfig(next))
-      .catch((e) => setError(String(e)));
+    setLocalConfig(next);
+    setConfig(next).catch((e) => {
+      setError(String(e));
+      getConfig()
+        .then(setLocalConfig)
+        .catch(() => {});
+    });
   }, []);
 
   useEffect(() => {
     if (tab === "setup" && config && !config.setupGuideSeen) {
-      saveConfig({ ...config, setupGuideSeen: true });
+      const next = { ...config, setupGuideSeen: true };
+      setConfig(next)
+        .then(() => setLocalConfig(next))
+        .catch((e) => setError(String(e)));
     }
-  }, [tab, config, saveConfig]);
+  }, [tab, config]);
 
   const handleEject = (id: string) => {
     eject(id)
@@ -73,6 +92,7 @@ export default function App() {
             <button
               key={t.id}
               type="button"
+              aria-current={tab === t.id ? "page" : undefined}
               onClick={() => setTab(t.id)}
               className={`rounded-md px-3 py-1.5 ${
                 tab === t.id
@@ -87,12 +107,15 @@ export default function App() {
       </header>
       <div className="flex-1 space-y-6 overflow-y-auto px-5 py-5">
         {error && (
-          <p
+          <div
             role="alert"
-            className="rounded-md bg-rose-50 px-3 py-2 text-rose-700 dark:bg-rose-950 dark:text-rose-300"
+            className="flex items-start justify-between gap-3 rounded-md bg-rose-50 px-3 py-2 text-rose-700 dark:bg-rose-950 dark:text-rose-300"
           >
-            {error}
-          </p>
+            <p>{error}</p>
+            <button type="button" className="shrink-0 underline" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
         )}
         {tab === "general" ? (
           <>
@@ -112,7 +135,7 @@ export default function App() {
                 <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">
                   Settings
                 </h2>
-                <SettingsForm config={config} onChange={saveConfig} />
+                <SettingsForm config={config} onChange={saveConfig} onError={setError} />
               </section>
             )}
           </>
