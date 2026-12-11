@@ -1,3 +1,4 @@
+pub mod adb;
 pub mod fake;
 pub mod parse;
 
