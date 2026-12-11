@@ -37,12 +37,30 @@ beforeEach(() => {
 });
 
 describe("App", () => {
-  it("registers listeners before loading state", async () => {
-    render(<App />);
-    await waitFor(() => expect(calls).toContain("invoke:get_devices"));
-    expect(calls.indexOf("listen:devices-changed")).toBeLessThan(
-      calls.indexOf("invoke:get_devices"),
+  it("waits for both listeners before loading state", async () => {
+    const resolvers: Record<string, () => void> = {};
+    listenMock.mockImplementation(
+      (name: string) =>
+        new Promise((resolve) => {
+          resolvers[name] = () => resolve(() => {});
+        }),
     );
+    render(<App />);
+    await waitFor(() => expect(Object.keys(resolvers)).toHaveLength(2));
+    const fetched = (cmd: string) => invokeMock.mock.calls.some(([c]) => c === cmd);
+    expect(fetched("get_devices")).toBe(false);
+    expect(fetched("get_config")).toBe(false);
+
+    resolvers["devices-changed"]();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetched("get_devices")).toBe(false);
+    expect(fetched("get_config")).toBe(false);
+
+    resolvers["show-tab"]();
+    await waitFor(() => {
+      expect(fetched("get_devices")).toBe(true);
+      expect(fetched("get_config")).toBe(true);
+    });
   });
 
   it("shows a dismissible alert when loading devices fails", async () => {
