@@ -36,7 +36,8 @@ phone's shared storage (`/sdcard`) through a small NFS server bound to `127.0.0.
 
 ## Known limits
 
-- Shows internal shared storage only (`/sdcard`), not SD cards or app-private folders.
+- Internal storage and SD cards (each as its own drive). Cards inserted while connected appear
+  after Eject + Mount or a replug. App-private folders are not shown.
 - If Android Studio or `adb` is running it holds the USB connection: quit it first.
 - Eject waits for uploads to finish (up to 8 seconds on quit). If the phone stops responding
   mid-upload, unplugging it releases the drive immediately and rescues the unsent files.

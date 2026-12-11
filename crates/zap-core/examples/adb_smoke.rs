@@ -32,6 +32,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await??;
     let fs = AdbFs::new(device);
     println!("Model: {}", fs.model().await?);
+    let volumes = fs.storage_volumes().await?;
+    if volumes.is_empty() {
+        println!("Storage volumes: none besides /sdcard");
+    }
+    for volume in &volumes {
+        let entries = fs.list(&volume.path).await.map(|e| e.len());
+        println!(
+            "Storage volume: {} writable: {} entries: {entries:?}",
+            volume.path, volume.writable
+        );
+    }
     if write_test {
         return media_scan_test(&fs).await;
     }

@@ -31,6 +31,7 @@ fn setup() -> Setup {
         writeback_delay: Duration::from_millis(0),
         listing_ttl: Duration::from_secs(60),
         scan_debounce: FAST_SCANS,
+        read_only: false,
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     Setup {
@@ -500,6 +501,7 @@ mod slow_device {
             writeback_delay: Duration::from_millis(0),
             listing_ttl: Duration::from_secs(60),
             scan_debounce: FAST_SCANS,
+            read_only: false,
         };
         let fs = ZapFs::new(slow.clone(), options).unwrap();
         (dir, fake, slow, fs)
@@ -725,6 +727,7 @@ async fn stopping_the_flusher_runs_the_last_scan_and_closes_the_queue() {
             quiet: Duration::from_secs(30),
             max_wait: Duration::from_secs(60),
         },
+        read_only: false,
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mut flusher = fs.spawn_flusher();
@@ -797,4 +800,78 @@ fn scan_targets_groups_per_folder() {
             "/sdcard/DCIM".to_string(),
         ]
     );
+}
+
+fn read_only_setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeDeviceFs::new("/storage/1A2B-3C4D"));
+    fake.add_dir("/storage/1A2B-3C4D/DCIM");
+    fake.add_file("/storage/1A2B-3C4D/DCIM/a.jpg", b"jpegdata");
+    let options = ZapFsOptions {
+        root: "/storage/1A2B-3C4D".into(),
+        cache_dir: dir.path().to_path_buf(),
+        writeback_delay: Duration::from_millis(0),
+        listing_ttl: Duration::from_secs(60),
+        scan_debounce: FAST_SCANS,
+        read_only: true,
+    };
+    let fs = ZapFs::new(fake.clone(), options).unwrap();
+    Setup {
+        _dir: dir,
+        fake,
+        fs,
+    }
+}
+
+fn rofs<T>(result: Result<T, nfsstat3>) -> bool {
+    matches!(result, Err(nfsstat3::NFS3ERR_ROFS))
+}
+
+#[tokio::test]
+async fn read_only_volume_rejects_every_change() {
+    let s = read_only_setup();
+    assert!(matches!(s.fs.capabilities(), VFSCapabilities::ReadOnly));
+    let (dcim, file) = dcim_and_file(&s).await;
+    let before = s.fake.paths();
+    assert!(rofs(s.fs.create(dcim, &name("new.txt"), sattr(None)).await));
+    assert!(rofs(
+        s.fs.create(dcim, &name(".DS_Store"), sattr(None)).await
+    ));
+    assert!(rofs(s.fs.create_exclusive(dcim, &name("new.txt")).await));
+    assert!(rofs(s.fs.mkdir(dcim, &name("Music")).await));
+    assert!(rofs(s.fs.mkdir(dcim, &name(".Trashes")).await));
+    assert!(rofs(s.fs.remove(dcim, &name("a.jpg")).await));
+    assert!(rofs(
+        s.fs.rename(dcim, &name("a.jpg"), dcim, &name("b.jpg"))
+            .await
+    ));
+    assert!(rofs(s.fs.write(file, 0, b"x").await));
+    assert!(rofs(s.fs.setattr(file, sattr(Some(0))).await));
+    assert!(rofs(
+        s.fs.symlink(
+            dcim,
+            &name("link"),
+            &b"a.jpg".as_slice().into(),
+            &sattr(None)
+        )
+        .await
+    ));
+    assert_eq!(s.fake.paths(), before);
+    assert_eq!(
+        s.fake.file("/storage/1A2B-3C4D/DCIM/a.jpg").unwrap(),
+        b"jpegdata"
+    );
+    assert_eq!(s.fs.pending_uploads(), 0);
+    assert!(s.fake.scanned_paths().is_empty());
+}
+
+#[tokio::test]
+async fn read_only_volume_still_reads() {
+    let s = read_only_setup();
+    let (dcim, file) = dcim_and_file(&s).await;
+    assert_eq!(s.fs.getattr(file).await.unwrap().size, 8);
+    assert_eq!(s.fs.setattr(file, sattr(None)).await.unwrap().size, 8);
+    assert_eq!(s.fs.read(file, 0, 100).await.unwrap().0, b"jpegdata");
+    let listing = s.fs.readdir(dcim, 0, 100).await.unwrap();
+    assert_eq!(names(&listing.entries), vec!["a.jpg"]);
 }

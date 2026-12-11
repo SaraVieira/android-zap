@@ -21,6 +21,15 @@ const TEMP_SUFFIX: &str = ".zap-part";
 const SDCARD: &str = "/sdcard";
 const MEDIA_ROOT: &str = "/storage/emulated/0";
 const SCAN_ACTION: &str = "android.intent.action.MEDIA_SCANNER_SCAN_FILE";
+const STORAGE: &str = "/storage";
+const PROBE_UNREADABLE: i32 = 3;
+const PROBE_READ_ONLY: i32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageVolume {
+    pub path: String,
+    pub writable: bool,
+}
 
 pub(crate) fn with_status(command: &str) -> String {
     format!("({command}) 2>&1; printf '\\n__ZAP_RC=%d\\n' $?")
@@ -171,6 +180,35 @@ pub(crate) fn scan_command(targets: &[String]) -> String {
         .join("; ")
 }
 
+pub(crate) fn parse_storage_volumes(listing: &str) -> Vec<String> {
+    let mut names: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.starts_with('.') && *n != "emulated" && *n != "self")
+        .collect();
+    names.sort_unstable();
+    names
+        .into_iter()
+        .map(|n| format!("{STORAGE}/{n}"))
+        .collect()
+}
+
+pub(crate) fn volume_probe_command(path: &str, pid: u32) -> String {
+    let p = shell_quote(path);
+    let probe = shell_quote(&format!("{path}/.zap-probe-{pid}"));
+    format!(
+        "[ -d {p} ] && [ -r {p} ] && [ -x {p} ] || exit {PROBE_UNREADABLE}; if touch {probe} 2>/dev/null; then rm -f {probe}; exit 0; fi; exit {PROBE_READ_ONLY}"
+    )
+}
+
+pub(crate) fn probe_writable(code: i32) -> Option<bool> {
+    match code {
+        0 => Some(true),
+        PROBE_READ_ONLY => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn map_adb(e: RustADBError) -> FsError {
     match e {
         RustADBError::ADBRequestFailed(message) => classify_stderr(&message),
@@ -272,6 +310,31 @@ impl AdbFs {
     pub async fn model(&self) -> FsResult<String> {
         let out = self.run("getprop ro.product.model").await?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    pub async fn storage_volumes(&self) -> FsResult<Vec<StorageVolume>> {
+        let listing = match self.run(&format!("ls -1 {STORAGE}")).await {
+            Ok(out) => String::from_utf8_lossy(&out).into_owned(),
+            Err(FsError::Disconnected) => return Err(FsError::Disconnected),
+            Err(e) => {
+                tracing::warn!(error = %e, "listing storage volumes failed");
+                return Ok(Vec::new());
+            }
+        };
+        let mut volumes = Vec::new();
+        for path in parse_storage_volumes(&listing) {
+            let probe = volume_probe_command(&path, std::process::id());
+            match self.run_raw(&probe).await {
+                Ok((_, code)) => {
+                    if let Some(writable) = probe_writable(code) {
+                        volumes.push(StorageVolume { path, writable });
+                    }
+                }
+                Err(FsError::Disconnected) => return Err(FsError::Disconnected),
+                Err(e) => tracing::warn!(error = %e, %path, "probing storage volume failed"),
+            }
+        }
+        Ok(volumes)
     }
 
     async fn push_verified(&self, src: &Path, path: &str, temp: &str) -> FsResult<()> {

@@ -82,12 +82,18 @@ pub struct ManagerPaths {
     pub mount_base: PathBuf,
 }
 
+struct Volume {
+    name: String,
+    handle: MountHandle,
+}
+
 struct Slot {
     kind: UsbKind,
     name: String,
     state: DeviceState,
     fs: Option<Arc<AdbFs>>,
-    mount: Option<MountHandle>,
+    mounts: Vec<Volume>,
+    reserved: Vec<String>,
     retry_at: Option<Instant>,
     busy: bool,
     generation: u64,
@@ -119,14 +125,96 @@ enum EjectGate<T> {
     Proceed(T),
 }
 
-fn eject_gate<T>(mount: &mut Option<T>, busy: bool) -> EjectGate<T> {
+fn eject_gate<T>(mounts: &mut Vec<T>, busy: bool) -> EjectGate<Vec<T>> {
     if busy {
-        return EjectGate::Busy;
+        EjectGate::Busy
+    } else if mounts.is_empty() {
+        EjectGate::NotMounted
+    } else {
+        EjectGate::Proceed(std::mem::take(mounts))
     }
-    match mount.take() {
-        Some(handle) => EjectGate::Proceed(handle),
-        None => EjectGate::NotMounted,
+}
+
+struct SortedEjects<D, H> {
+    done: Vec<(String, D)>,
+    kept: Vec<(String, H)>,
+    reason: Option<String>,
+}
+
+type EjectResult<D, H> = (String, Result<D, (H, String)>);
+
+fn sort_ejects<D, H>(results: Vec<EjectResult<D, H>>) -> SortedEjects<D, H> {
+    let mut sorted = SortedEjects {
+        done: Vec::new(),
+        kept: Vec::new(),
+        reason: None,
+    };
+    for (name, result) in results {
+        match result {
+            Ok(done) => sorted.done.push((name, done)),
+            Err((handle, reason)) => {
+                sorted.reason.get_or_insert(reason);
+                sorted.kept.push((name, handle));
+            }
+        }
     }
+    sorted
+}
+
+fn in_use_message(names: &[String], reason: &str) -> String {
+    let verb = if names.len() > 1 { "are" } else { "is" };
+    format!(
+        "{} {verb} in use ({reason}). Close any files open on the phone and try again.",
+        names.join(", ")
+    )
+}
+
+fn sd_volume_names(device: &str, extra: usize, taken: &[String]) -> Vec<String> {
+    let mut taken = taken.to_vec();
+    names::volume_names(device, extra)
+        .into_iter()
+        .skip(1)
+        .map(|base| {
+            let name = names::unique_name(&sanitize_volume_name(&base), &taken);
+            taken.push(name.clone());
+            name
+        })
+        .collect()
+}
+
+fn volume_names_in_use(others: impl IntoIterator<Item = (String, Vec<String>)>) -> Vec<String> {
+    let mut names: Vec<String> = others
+        .into_iter()
+        .flat_map(|(name, volumes)| std::iter::once(name).chain(volumes))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn names_in_use(slots: &HashMap<String, Slot>, except: &str) -> Vec<String> {
+    volume_names_in_use(
+        slots
+            .iter()
+            .filter(|(k, s)| k.as_str() != except && s.fs.is_some())
+            .map(|(_, s)| {
+                let volumes = s
+                    .mounts
+                    .iter()
+                    .map(|v| v.name.clone())
+                    .chain(s.reserved.iter().cloned())
+                    .collect();
+                (s.name.clone(), volumes)
+            }),
+    )
+}
+
+fn mounted_state(mounts: &[Volume]) -> Option<DeviceState> {
+    let primary = mounts.first()?;
+    Some(DeviceState::Mounted {
+        mount_point: primary.handle.mount_point.display().to_string(),
+        uploading: mounts.iter().map(|v| v.handle.fs.pending_uploads()).sum(),
+    })
 }
 
 fn auth_retry_delay(attempt: u32) -> Option<Duration> {
@@ -220,8 +308,8 @@ impl DeviceManager {
         let slots = self.slots.lock().await;
         slots
             .get(id)
-            .and_then(|s| s.mount.as_ref())
-            .map(|m| m.mount_point.clone())
+            .and_then(|s| s.mounts.first())
+            .map(|v| v.handle.mount_point.clone())
     }
 
     pub async fn run(self) {
@@ -290,7 +378,8 @@ impl DeviceManager {
                         name,
                         state,
                         fs: None,
-                        mount: None,
+                        mounts: Vec::new(),
+                        reserved: Vec::new(),
                         retry_at: None,
                         busy: false,
                         generation: self.generations.fetch_add(1, Ordering::SeqCst),
@@ -320,18 +409,22 @@ impl DeviceManager {
             }
         }
         for slot in slots.values_mut() {
-            if let (Some(mount), DeviceState::Mounted { uploading, .. }) =
-                (&slot.mount, &mut slot.state)
+            if matches!(slot.state, DeviceState::Mounted { .. })
+                && let Some(state) = mounted_state(&slot.mounts)
             {
-                *uploading = mount.fs.pending_uploads();
+                slot.state = state;
             }
         }
         self.publish(&slots);
     }
 
     async fn release(&self, slot: Slot) {
-        if let Some(mount) = slot.mount {
-            self.spawn_teardown(slot.name, mount).await;
+        self.teardown_all(slot.mounts).await;
+    }
+
+    async fn teardown_all(&self, volumes: Vec<Volume>) {
+        for volume in volumes {
+            self.spawn_teardown(volume.name, volume.handle).await;
         }
     }
 
@@ -459,12 +552,10 @@ impl DeviceManager {
         };
         {
             let mut slots = self.slots.lock().await;
-            let active: Vec<String> = slots
-                .iter()
-                .filter(|(k, s)| k.as_str() != key && s.fs.is_some())
-                .map(|(_, s)| s.name.clone())
-                .collect();
-            let taken = taken_names(active, &self.tearing_down.lock().unwrap());
+            let taken = taken_names(
+                names_in_use(&slots, key),
+                &self.tearing_down.lock().unwrap(),
+            );
             let Some(slot) = slot_mut(&mut slots, key, generation) else {
                 return;
             };
@@ -492,7 +583,7 @@ impl DeviceManager {
         let (name, fs) = {
             let mut slots = self.slots.lock().await;
             let slot = slots.get_mut(id).ok_or("Unknown device")?;
-            match mount_gate(slot.mount.is_some(), slot.busy) {
+            match mount_gate(!slot.mounts.is_empty(), slot.busy) {
                 Gate::AlreadyMounted => return Ok(()),
                 Gate::Busy => return Err(DEVICE_BUSY.to_string()),
                 Gate::Proceed => {}
@@ -508,46 +599,45 @@ impl DeviceManager {
             slot.busy = true;
             (slot.name.clone(), fs)
         };
-        let device_fs: Arc<dyn DeviceFs> = fs;
-        let options = ZapFsOptions {
-            root: DEVICE_ROOT.to_string(),
-            cache_dir: self.paths.cache_dir.join(&name),
-            writeback_delay: Duration::from_secs(1),
-            listing_ttl: Duration::from_secs(5),
-            scan_debounce: ScanDebounce::default(),
-        };
-        let result = match ZapFs::new(device_fs, options) {
-            Ok(zap) => self
-                .mounter
-                .mount(&name, zap)
-                .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+        let result = match self
+            .mount_volume(&name, fs.clone(), DEVICE_ROOT, false)
+            .await
+        {
+            Ok(handle) => {
+                let mut volumes = vec![Volume {
+                    name: name.clone(),
+                    handle,
+                }];
+                volumes.extend(self.mount_extra_volumes(id, &name, &fs).await);
+                Ok(volumes)
+            }
+            Err(message) => Err(message),
         };
         let mut slots = self.slots.lock().await;
         if let Some(slot) = slots.get_mut(id) {
             slot.busy = false;
+            slot.reserved.clear();
         }
         let result = match result {
-            Ok(handle) if self.is_shutting_down() => {
-                self.spawn_teardown(name.clone(), handle).await;
+            Ok(volumes) if self.is_shutting_down() => {
+                self.teardown_all(volumes).await;
                 Err(SHUTTING_DOWN.to_string())
             }
             other => other,
         };
         let outcome = match (slots.get_mut(id), result) {
-            (Some(slot), Ok(handle)) => {
-                let mount_point = handle.mount_point.clone();
+            (Some(slot), Ok(volumes)) => {
+                let mount_point = volumes[0].handle.mount_point.clone();
                 slot.state = DeviceState::Mounted {
                     mount_point: mount_point.display().to_string(),
                     uploading: 0,
                 };
-                slot.mount = Some(handle);
+                slot.mounts = volumes;
                 let _ = self.notice_tx.send(Notice::Mounted { mount_point });
                 Ok(())
             }
-            (None, Ok(handle)) => {
-                self.spawn_teardown(name, handle).await;
+            (None, Ok(volumes)) => {
+                self.teardown_all(volumes).await;
                 Err("Device was unplugged".to_string())
             }
             (Some(slot), Err(message)) => {
@@ -562,48 +652,127 @@ impl DeviceManager {
         outcome
     }
 
+    async fn mount_volume(
+        &self,
+        name: &str,
+        fs: Arc<AdbFs>,
+        root: &str,
+        read_only: bool,
+    ) -> Result<MountHandle, String> {
+        let device_fs: Arc<dyn DeviceFs> = fs;
+        let options = ZapFsOptions {
+            root: root.to_string(),
+            cache_dir: self.paths.cache_dir.join(name),
+            writeback_delay: Duration::from_secs(1),
+            listing_ttl: Duration::from_secs(5),
+            scan_debounce: ScanDebounce::default(),
+            read_only,
+        };
+        match ZapFs::new(device_fs, options) {
+            Ok(zap) => self
+                .mounter
+                .mount(name, zap)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn mount_extra_volumes(&self, id: &str, device: &str, fs: &Arc<AdbFs>) -> Vec<Volume> {
+        let found = match fs.storage_volumes().await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not look for SD cards");
+                return Vec::new();
+            }
+        };
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let names = {
+            let mut slots = self.slots.lock().await;
+            let mut taken =
+                taken_names(names_in_use(&slots, id), &self.tearing_down.lock().unwrap());
+            taken.push(device.to_string());
+            let names = sd_volume_names(device, found.len(), &taken);
+            let Some(slot) = slots.get_mut(id) else {
+                return Vec::new();
+            };
+            slot.reserved = names.clone();
+            names
+        };
+        let mut mounted = Vec::new();
+        for (volume, name) in found.into_iter().zip(names) {
+            match self
+                .mount_volume(&name, fs.clone(), &volume.path, !volume.writable)
+                .await
+            {
+                Ok(handle) => mounted.push(Volume { name, handle }),
+                Err(e) => {
+                    tracing::warn!(volume = %volume.path, error = %e, "mounting SD card failed")
+                }
+            }
+        }
+        mounted
+    }
+
     pub async fn eject(&self, id: &str) -> Result<Vec<String>, String> {
-        let (handle, previous, name) = {
+        let volumes = {
             let mut slots = self.slots.lock().await;
             let Some(slot) = slots.get_mut(id) else {
                 return Ok(Vec::new());
             };
-            let handle = match eject_gate(&mut slot.mount, slot.busy) {
+            let volumes = match eject_gate(&mut slot.mounts, slot.busy) {
                 EjectGate::NotMounted => return Ok(Vec::new()),
                 EjectGate::Busy => return Err(DEVICE_BUSY.to_string()),
-                EjectGate::Proceed(handle) => handle,
+                EjectGate::Proceed(volumes) => volumes,
             };
             slot.busy = true;
-            let previous = std::mem::replace(&mut slot.state, DeviceState::Ejecting);
-            let name = slot.name.clone();
+            slot.reserved = volumes.iter().map(|v| v.name.clone()).collect();
+            slot.state = DeviceState::Ejecting;
             self.publish(&slots);
-            (handle, previous, name)
+            volumes
         };
-        let result = handle.unmount(false).await;
+        let mut results = Vec::with_capacity(volumes.len());
+        for volume in volumes {
+            results.push((volume.name, volume.handle.unmount(false).await));
+        }
+        let sorted = sort_ejects(results);
         let mut slots = self.slots.lock().await;
         if let Some(slot) = slots.get_mut(id) {
             slot.busy = false;
+            slot.reserved.clear();
         }
-        let outcome = match result {
-            Ok(done) => {
-                if let Some(slot) = slots.get_mut(id) {
-                    slot.state = DeviceState::Ready;
-                }
-                report_lost(&self.notice_tx, name, &done);
-                Ok(done.lost)
+        let mut lost = Vec::new();
+        for (name, done) in sorted.done {
+            report_lost(&self.notice_tx, name, &done);
+            lost.extend(done.lost);
+        }
+        let outcome = if sorted.kept.is_empty() {
+            if let Some(slot) = slots.get_mut(id) {
+                slot.state = DeviceState::Ready;
             }
-            Err((handle, reason)) => {
-                match slots.get_mut(id) {
-                    Some(slot) => {
-                        slot.mount = Some(handle);
-                        slot.state = previous;
+            Ok(lost)
+        } else {
+            let names: Vec<String> = sorted.kept.iter().map(|(n, _)| n.clone()).collect();
+            let kept: Vec<Volume> = sorted
+                .kept
+                .into_iter()
+                .map(|(name, handle)| Volume { name, handle })
+                .collect();
+            match slots.get_mut(id) {
+                Some(slot) => {
+                    slot.mounts = kept;
+                    if let Some(state) = mounted_state(&slot.mounts) {
+                        slot.state = state;
                     }
-                    None => self.spawn_teardown(name.clone(), handle).await,
                 }
-                Err(format!(
-                    "{name} is in use ({reason}). Close any files open on the phone and try again."
-                ))
+                None => self.teardown_all(kept).await,
             }
+            Err(in_use_message(
+                &names,
+                sorted.reason.as_deref().unwrap_or("in use"),
+            ))
         };
         self.publish(&slots);
         outcome
@@ -611,15 +780,15 @@ impl DeviceManager {
 
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let handles: Vec<(String, MountHandle)> = {
+        let volumes: Vec<Volume> = {
             let mut slots = self.slots.lock().await;
             slots
                 .values_mut()
-                .filter_map(|s| s.mount.take().map(|m| (s.name.clone(), m)))
+                .flat_map(|s| std::mem::take(&mut s.mounts))
                 .collect()
         };
         let mut unmounts = JoinSet::new();
-        for (name, handle) in handles {
+        for Volume { name, handle } in volumes {
             let notices = self.notice_tx.clone();
             unmounts.spawn(async move {
                 let done = match handle.unmount_within(SHUTDOWN_FLUSH_DEADLINE).await {

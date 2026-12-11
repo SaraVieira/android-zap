@@ -320,3 +320,53 @@ am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///storag
     assert!(!command.contains(['\n', '$', '\\', '`', '(', ')']));
     assert_eq!(command.matches('\'').count(), 2 * targets.len());
 }
+
+#[test]
+fn storage_volumes_skip_emulated_and_self() {
+    assert_eq!(
+        parse_storage_volumes("emulated\nself\n1A2B-3C4D\n"),
+        vec!["/storage/1A2B-3C4D"]
+    );
+}
+
+#[test]
+fn storage_volumes_can_be_empty() {
+    assert!(parse_storage_volumes("emulated\nself\n").is_empty());
+    assert!(parse_storage_volumes("").is_empty());
+}
+
+#[test]
+fn storage_volumes_skip_hidden_entries() {
+    assert_eq!(
+        parse_storage_volumes(".hidden\nemulated\n.zap\nself\nABCD-1234\n"),
+        vec!["/storage/ABCD-1234"]
+    );
+}
+
+#[test]
+fn storage_volumes_list_every_card_sorted() {
+    assert_eq!(
+        parse_storage_volumes("self\r\nFFFF-0001\r\nemulated\r\n  \r\n0A0A-1B1B\r\n"),
+        vec!["/storage/0A0A-1B1B", "/storage/FFFF-0001"]
+    );
+}
+
+#[test]
+fn volume_probe_checks_access_then_writes_and_removes_a_probe() {
+    assert_eq!(
+        volume_probe_command("/storage/1A2B-3C4D", 42),
+        "[ -d '/storage/1A2B-3C4D' ] && [ -r '/storage/1A2B-3C4D' ] && [ -x '/storage/1A2B-3C4D' ] || exit 3; if touch '/storage/1A2B-3C4D/.zap-probe-42' 2>/dev/null; then rm -f '/storage/1A2B-3C4D/.zap-probe-42'; exit 0; fi; exit 4"
+    );
+    assert_eq!(probe_writable(0), Some(true));
+    assert_eq!(probe_writable(4), Some(false));
+    assert_eq!(probe_writable(3), None);
+    assert_eq!(probe_writable(1), None);
+}
+
+#[test]
+fn media_path_leaves_sd_card_paths_alone() {
+    assert_eq!(
+        media_path("/storage/1A2B-3C4D/DCIM/a.jpg"),
+        "/storage/1A2B-3C4D/DCIM/a.jpg"
+    );
+}

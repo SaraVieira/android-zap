@@ -35,6 +35,7 @@ async fn finder_style_operations_through_a_real_mount() {
         writeback_delay: Duration::from_millis(100),
         listing_ttl: Duration::from_secs(1),
         scan_debounce: ScanDebounce::default(),
+        read_only: false,
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
@@ -102,6 +103,7 @@ async fn unplug_rescues_pending_uploads() {
         writeback_delay: Duration::from_secs(60),
         listing_ttl: Duration::from_secs(1),
         scan_debounce: ScanDebounce::default(),
+        read_only: false,
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
@@ -146,6 +148,7 @@ async fn bounded_unmount_rescues_uploads_that_miss_the_deadline() {
         writeback_delay: Duration::from_secs(60),
         listing_ttl: Duration::from_secs(1),
         scan_debounce: ScanDebounce::default(),
+        read_only: false,
     };
     let fs = ZapFs::new(fake.clone(), options).unwrap();
     let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
@@ -182,5 +185,44 @@ async fn bounded_unmount_rescues_uploads_that_miss_the_deadline() {
         b"late"
     );
     assert!(fake.file("/sdcard/DCIM/slow.txt").is_none());
+    assert!(!mounted_at(&mp));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts a real NFS volume; run with `pnpm test:mount`"]
+async fn read_only_volume_through_a_real_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = std::fs::canonicalize(tmp.path()).unwrap();
+    let fake = Arc::new(FakeDeviceFs::new("/storage/1A2B-3C4D"));
+    fake.add_file("/storage/1A2B-3C4D/song.mp3", b"music");
+    let options = ZapFsOptions {
+        root: "/storage/1A2B-3C4D".into(),
+        cache_dir: tmp_path.join("cache"),
+        writeback_delay: Duration::from_millis(100),
+        listing_ttl: Duration::from_secs(1),
+        scan_debounce: ScanDebounce::default(),
+        read_only: true,
+    };
+    let fs = ZapFs::new(fake.clone(), options).unwrap();
+    let mounter = Mounter::new(tmp_path.join("mnt"), tmp_path.join("rescue"));
+    let handle = mounter.mount("Zap Test SD", fs).await.unwrap();
+    let mp = handle.mount_point.clone();
+    let _guard = UnmountGuard(mp.clone());
+
+    let reader = mp.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(std::fs::read(reader.join("song.mp3")).unwrap(), b"music");
+        assert!(std::fs::write(reader.join("new.txt"), b"x").is_err());
+        assert!(std::fs::create_dir(reader.join("Music")).is_err());
+        assert!(std::fs::remove_file(reader.join("song.mp3")).is_err());
+    })
+    .await
+    .unwrap();
+
+    let result = handle.unmount(false).await.ok().unwrap();
+    assert!(result.lost.is_empty());
+    assert_eq!(fake.file("/storage/1A2B-3C4D/song.mp3").unwrap(), b"music");
+    assert!(fake.file("/storage/1A2B-3C4D/new.txt").is_none());
+    assert!(!fake.paths().iter().any(|p| p.ends_with("/Music")));
     assert!(!mounted_at(&mp));
 }

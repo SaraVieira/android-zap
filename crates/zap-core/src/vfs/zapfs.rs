@@ -46,6 +46,7 @@ pub struct ZapFsOptions {
     pub writeback_delay: Duration,
     pub listing_ttl: Duration,
     pub scan_debounce: ScanDebounce,
+    pub read_only: bool,
 }
 
 pub struct Flusher {
@@ -223,6 +224,7 @@ struct Inner {
     ns: tokio::sync::Mutex<()>,
     scanner: Arc<Scanner>,
     scan_debounce: ScanDebounce,
+    read_only: bool,
 }
 
 impl Inner {
@@ -294,6 +296,7 @@ impl ZapFs {
             ns: tokio::sync::Mutex::new(()),
             scanner: Arc::new(Scanner::new()),
             scan_debounce: opts.scan_debounce,
+            read_only: opts.read_only,
             fs,
         };
         Ok(Self {
@@ -431,6 +434,14 @@ impl ZapFs {
             }
         }
         scanner.wake.notify_one();
+    }
+
+    fn writable(&self) -> Result<(), nfsstat3> {
+        if self.inner.read_only {
+            Err(nfsstat3::NFS3ERR_ROFS)
+        } else {
+            Ok(())
+        }
     }
 
     fn path_of(&self, id: fileid3) -> Result<String, nfsstat3> {
@@ -674,7 +685,11 @@ impl ZapFs {
 #[async_trait]
 impl NFSFileSystem for ZapFs {
     fn capabilities(&self) -> VFSCapabilities {
-        VFSCapabilities::ReadWrite
+        if self.inner.read_only {
+            VFSCapabilities::ReadOnly
+        } else {
+            VFSCapabilities::ReadWrite
+        }
     }
 
     fn root_dir(&self) -> fileid3 {
@@ -707,6 +722,7 @@ impl NFSFileSystem for ZapFs {
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
         if let set_size3::size(size) = setattr.size {
+            self.writable()?;
             let path = self.path_of(id)?;
             self.truncate(&path, size).await?;
         }
@@ -738,6 +754,7 @@ impl NFSFileSystem for ZapFs {
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        self.writable()?;
         let path = self.path_of(id)?;
         let i = &self.inner;
         if self.resolve(&path).await?.kind == EntryKind::Dir {
@@ -759,6 +776,7 @@ impl NFSFileSystem for ZapFs {
         filename: &filename3,
         _attr: sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.writable()?;
         let path = self.child_path(dirid, filename)?;
         if is_dir(&self.resolve(&path).await) {
             return Err(nfsstat3::NFS3ERR_EXIST);
@@ -772,6 +790,7 @@ impl NFSFileSystem for ZapFs {
         dirid: fileid3,
         filename: &filename3,
     ) -> Result<fileid3, nfsstat3> {
+        self.writable()?;
         let path = self.child_path(dirid, filename)?;
         let i = &self.inner;
         let exists = if self.junk(&path) {
@@ -790,6 +809,7 @@ impl NFSFileSystem for ZapFs {
         dirid: fileid3,
         dirname: &filename3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.writable()?;
         let path = self.child_path(dirid, dirname)?;
         let i = &self.inner;
         if self.junk(&path) {
@@ -804,6 +824,7 @@ impl NFSFileSystem for ZapFs {
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
+        self.writable()?;
         let path = self.child_path(dirid, filename)?;
         let i = &self.inner;
         let _ns = i.ns.lock().await;
@@ -847,6 +868,7 @@ impl NFSFileSystem for ZapFs {
         to_dirid: fileid3,
         to_filename: &filename3,
     ) -> Result<(), nfsstat3> {
+        self.writable()?;
         let from = self.child_path(from_dirid, from_filename)?;
         let to = self.child_path(to_dirid, to_filename)?;
         let i = &self.inner;
@@ -956,6 +978,7 @@ impl NFSFileSystem for ZapFs {
         _symlink: &nfspath3,
         _attr: &sattr3,
     ) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.writable()?;
         Err(nfsstat3::NFS3ERR_NOTSUPP)
     }
 
