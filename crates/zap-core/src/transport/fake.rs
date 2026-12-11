@@ -145,7 +145,7 @@ impl DeviceFs for FakeDeviceFs {
         for chunk in data.chunks(64 * 1024) {
             out.write_all(chunk)?;
             if let Some(delay) = delay {
-                std::thread::sleep(delay);
+                tokio::time::sleep(delay).await;
             }
         }
         Ok(())

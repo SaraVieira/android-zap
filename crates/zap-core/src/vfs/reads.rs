@@ -20,7 +20,7 @@ pub struct Download {
     file: File,
     size: u64,
     mtime: u32,
-    seq: u64,
+    last_used: AtomicU64,
     transfer: Arc<Transfer>,
     state: AtomicU8,
 }
@@ -108,7 +108,12 @@ impl Downloads {
         let mut items = self.items.lock().unwrap();
         if let Some(existing) = items.get(path) {
             if existing.size == entry.size && existing.mtime == entry.mtime {
-                return (existing.state() != FAILED).then(|| existing.clone());
+                if existing.state() == FAILED {
+                    return None;
+                }
+                let tick = self.counter.fetch_add(1, Ordering::SeqCst);
+                existing.last_used.store(tick, Ordering::SeqCst);
+                return Some(existing.clone());
             }
             dropped.extend(items.remove(path));
         }
@@ -120,7 +125,7 @@ impl Downloads {
             let oldest = items
                 .iter()
                 .filter(|(_, d)| d.state() != RUNNING)
-                .min_by_key(|(_, d)| d.seq)
+                .min_by_key(|(_, d)| d.last_used.load(Ordering::SeqCst))
                 .map(|(key, _)| key.clone())?;
             dropped.extend(items.remove(&oldest));
         }
@@ -136,7 +141,7 @@ impl Downloads {
             file,
             size: entry.size,
             mtime: entry.mtime,
-            seq,
+            last_used: AtomicU64::new(seq),
             transfer: Arc::new(Transfer::default()),
             state: AtomicU8::new(RUNNING),
         });
@@ -159,6 +164,16 @@ impl Downloads {
         let removed = self.items.lock().unwrap().remove(path);
         if let Some(download) = removed {
             download.discard();
+        }
+    }
+}
+
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        if let Ok(items) = self.items.get_mut() {
+            for download in items.values() {
+                download.transfer.cancel();
+            }
         }
     }
 }

@@ -82,7 +82,7 @@ fn slow_device(delay: Duration) -> Arc<FakeDeviceFs> {
     fake
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn invalidate_cancels_running_download() {
     let dir = tempfile::tempdir().unwrap();
     let fake = slow_device(Duration::from_millis(100));
@@ -117,7 +117,7 @@ async fn failed_download_is_not_restarted_for_same_version() {
     assert!(downloads.start(fs, "/sdcard/missing", &changed).is_some());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn limits_concurrent_downloads() {
     let dir = tempfile::tempdir().unwrap();
     let fs: Arc<dyn DeviceFs> = slow_device(Duration::from_millis(50));
@@ -173,12 +173,35 @@ async fn evicts_oldest_finished_entries() {
         let entry = fs.stat(&path).await.unwrap();
         let dl = downloads.start(fs.clone(), &path, &entry).unwrap();
         assert!(dl.wait_for(100, Duration::from_secs(5)).await);
+        while dl.state() == RUNNING {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         temps.push(dl.temp().to_path_buf());
+        if name == "d" {
+            let a = fs.stat("/sdcard/a").await.unwrap();
+            assert!(downloads.start(fs.clone(), "/sdcard/a", &a).is_some());
+        }
     }
-    assert!(!downloads.has("/sdcard/a"));
-    assert!(!temps[0].exists());
-    for name in ["b", "c", "d", "e"] {
+    assert!(downloads.has("/sdcard/a"));
+    assert!(!downloads.has("/sdcard/b"));
+    assert!(!temps[1].exists());
+    for name in ["c", "d", "e"] {
         assert!(downloads.has(&format!("/sdcard/{name}")));
     }
     assert_eq!(downloads.items.lock().unwrap().len(), MAX_ENTRIES);
+}
+
+#[tokio::test]
+async fn dropping_downloads_cancels_pulls() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn DeviceFs> = slow_device(Duration::from_millis(100));
+    let entry = fs.stat("/sdcard/a").await.unwrap();
+    let downloads = Downloads::new(dir.path().join("dl")).unwrap();
+    let dl = downloads.start(fs, "/sdcard/a", &entry).unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(downloads);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(dl.transfer.is_cancelled());
+    assert!(dl.progress() < 200_000);
+    assert_eq!(dl.state(), FAILED);
 }
