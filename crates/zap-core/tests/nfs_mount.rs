@@ -1,0 +1,67 @@
+use std::sync::Arc;
+use std::time::Duration;
+use zap_core::mounter::Mounter;
+use zap_core::transport::fake::FakeDeviceFs;
+use zap_core::vfs::{ZapFs, ZapFsOptions};
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "mounts a real NFS volume; run with `pnpm test:mount`"]
+async fn finder_style_operations_through_a_real_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeDeviceFs::new("/sdcard"));
+    fake.add_dir("/sdcard/DCIM");
+    fake.add_file("/sdcard/DCIM/a.jpg", b"jpegdata");
+    let video: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fake.add_file("/sdcard/video.mp4", &video);
+
+    let options = ZapFsOptions {
+        root: "/sdcard".into(),
+        cache_dir: tmp.path().join("cache"),
+        writeback_delay: Duration::from_millis(100),
+        listing_ttl: Duration::from_secs(1),
+    };
+    let fs = ZapFs::new(fake.clone(), options).unwrap();
+    let mounter = Mounter::new(tmp.path().join("mnt"));
+    let handle = mounter.mount("Zap Test", fs).await.unwrap();
+    let mp = handle.mount_point.clone();
+
+    let mount_point = tokio::task::spawn_blocking(move || {
+        assert_eq!(std::fs::read(mp.join("DCIM/a.jpg")).unwrap(), b"jpegdata");
+        assert_eq!(std::fs::read(mp.join("video.mp4")).unwrap(), video);
+        std::fs::write(mp.join("DCIM/new.txt"), b"hello").unwrap();
+        std::fs::create_dir(mp.join("Music")).unwrap();
+        for i in 0..50u8 {
+            std::fs::write(mp.join(format!("Music/t{i}.mp3")), vec![i; 4096]).unwrap();
+        }
+        std::fs::rename(mp.join("DCIM/new.txt"), mp.join("DCIM/renamed.txt")).unwrap();
+        let status = std::process::Command::new("xattr")
+            .args(["-w", "com.androidzap.test", "1"])
+            .arg(mp.join("DCIM/a.jpg"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(mp.join("big.bin"), &big).unwrap();
+        assert_eq!(std::fs::read(mp.join("big.bin")).unwrap(), big);
+        mp
+    })
+    .await
+    .unwrap();
+
+    let lost = handle.unmount(false).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(fake.file("/sdcard/DCIM/renamed.txt").unwrap(), b"hello");
+    assert_eq!(fake.file("/sdcard/Music/t49.mp3").unwrap().len(), 4096);
+    assert_eq!(fake.file("/sdcard/big.bin").unwrap().len(), 3_000_000);
+    let paths = fake.paths();
+    assert!(
+        paths
+            .iter()
+            .all(|p| !p.contains("/._") && !p.ends_with(".DS_Store")),
+        "{paths:?}"
+    );
+    assert!(
+        !mount_point.exists(),
+        "the mount point folder is removed after unmount"
+    );
+}
