@@ -1,0 +1,201 @@
+use super::{DeviceFs, Entry, EntryKind, FsError, FsResult, ProgressWriter, parent_and_name};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const FAKE_MTIME: u32 = 1_700_000_000;
+
+#[derive(Clone, Debug)]
+struct Node {
+    kind: EntryKind,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct FakeDeviceFs {
+    nodes: Mutex<BTreeMap<String, Node>>,
+    denied: Mutex<HashSet<String>>,
+    pub list_calls: AtomicUsize,
+    pub push_calls: AtomicUsize,
+}
+
+impl FakeDeviceFs {
+    pub fn new(root: &str) -> Self {
+        let fs = Self::default();
+        fs.add_dir(root);
+        fs
+    }
+
+    pub fn add_dir(&self, path: &str) {
+        let node = Node {
+            kind: EntryKind::Dir,
+            data: Vec::new(),
+        };
+        self.nodes.lock().unwrap().insert(path.to_string(), node);
+    }
+
+    pub fn add_file(&self, path: &str, data: &[u8]) {
+        let node = Node {
+            kind: EntryKind::File,
+            data: data.to_vec(),
+        };
+        self.nodes.lock().unwrap().insert(path.to_string(), node);
+    }
+
+    pub fn deny(&self, path: &str) {
+        self.denied.lock().unwrap().insert(path.to_string());
+    }
+
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        let nodes = self.nodes.lock().unwrap();
+        nodes
+            .get(path)
+            .filter(|n| n.kind == EntryKind::File)
+            .map(|n| n.data.clone())
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        self.nodes.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn check(&self, path: &str) -> FsResult<()> {
+        if self.denied.lock().unwrap().contains(path) {
+            Err(FsError::PermissionDenied)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_dir(&self, path: &str) -> FsResult<()> {
+        match self.nodes.lock().unwrap().get(path) {
+            Some(n) if n.kind == EntryKind::Dir => Ok(()),
+            Some(_) => Err(FsError::Other("not a directory".into())),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    fn entry(path: &str, node: &Node) -> Entry {
+        let name = parent_and_name(path).1;
+        match node.kind {
+            EntryKind::Dir => Entry::dir(&name, FAKE_MTIME),
+            _ => Entry::file(&name, node.data.len() as u64, FAKE_MTIME),
+        }
+    }
+}
+
+#[async_trait]
+impl DeviceFs for FakeDeviceFs {
+    async fn list(&self, path: &str) -> FsResult<Vec<Entry>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.check(path)?;
+        self.require_dir(path)?;
+        let nodes = self.nodes.lock().unwrap();
+        Ok(nodes
+            .iter()
+            .filter(|(p, _)| p.as_str() != path && parent_and_name(p).0 == path)
+            .map(|(p, n)| Self::entry(p, n))
+            .collect())
+    }
+
+    async fn stat(&self, path: &str) -> FsResult<Entry> {
+        self.check(path)?;
+        let nodes = self.nodes.lock().unwrap();
+        nodes
+            .get(path)
+            .map(|n| Self::entry(path, n))
+            .ok_or(FsError::NotFound)
+    }
+
+    async fn read_range(&self, path: &str, offset: u64, len: u32) -> FsResult<Vec<u8>> {
+        self.check(path)?;
+        let data = self.file(path).ok_or(FsError::NotFound)?;
+        let start = (offset as usize).min(data.len());
+        let end = (start + len as usize).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+
+    async fn pull_to(&self, path: &str, dest: &Path, progress: Arc<AtomicU64>) -> FsResult<()> {
+        self.check(path)?;
+        let data = self.file(path).ok_or(FsError::NotFound)?;
+        let mut out = ProgressWriter::new(std::fs::File::create(dest)?, progress);
+        for chunk in data.chunks(64 * 1024) {
+            out.write_all(chunk)?;
+        }
+        Ok(())
+    }
+
+    async fn push_from(&self, src: &Path, path: &str) -> FsResult<()> {
+        self.push_calls.fetch_add(1, Ordering::SeqCst);
+        let parent = parent_and_name(path).0;
+        self.check(&parent)?;
+        self.require_dir(&parent)?;
+        let data = std::fs::read(src)?;
+        self.add_file(path, &data);
+        Ok(())
+    }
+
+    async fn mkdir(&self, path: &str) -> FsResult<()> {
+        let parent = parent_and_name(path).0;
+        self.check(&parent)?;
+        self.require_dir(&parent)?;
+        if self.nodes.lock().unwrap().contains_key(path) {
+            return Err(FsError::Exists);
+        }
+        self.add_dir(path);
+        Ok(())
+    }
+
+    async fn remove_file(&self, path: &str) -> FsResult<()> {
+        self.check(path)?;
+        let mut nodes = self.nodes.lock().unwrap();
+        match nodes.get(path) {
+            Some(n) if n.kind == EntryKind::Dir => Err(FsError::Other("is a directory".into())),
+            Some(_) => {
+                nodes.remove(path);
+                Ok(())
+            }
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    async fn remove_dir(&self, path: &str) -> FsResult<()> {
+        self.check(path)?;
+        self.require_dir(path)?;
+        let prefix = format!("{path}/");
+        let mut nodes = self.nodes.lock().unwrap();
+        if nodes.keys().any(|k| k.starts_with(&prefix)) {
+            return Err(FsError::NotEmpty);
+        }
+        nodes.remove(path);
+        Ok(())
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> FsResult<()> {
+        self.check(from)?;
+        self.check(to)?;
+        let prefix = format!("{from}/");
+        let mut nodes = self.nodes.lock().unwrap();
+        if !nodes.contains_key(from) {
+            return Err(FsError::NotFound);
+        }
+        let moved: Vec<String> = nodes
+            .keys()
+            .filter(|k| k.as_str() == from || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        nodes.remove(to);
+        for old in moved {
+            if let Some(node) = nodes.remove(&old) {
+                nodes.insert(format!("{to}{}", &old[from.len()..]), node);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "fake_tests.rs"]
+mod tests;
